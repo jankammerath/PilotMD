@@ -2,6 +2,16 @@
 
 A Palm Pilot (min. Palm OS 2.0) app compiled to `PilotMD.prc` that renders Markdown documents, paired with a desktop Python CLI that compiles Markdown files from `markdown/` into `PilotMD-Docs.pdb`.
 
+## Screenshots
+
+| Launcher | Document List |
+| :---: | :---: |
+| ![PilotMD in Launcher](screenshots/app_home.png) | ![Markdown Document List](screenshots/md_list.png) |
+
+| Markdown View 1 | Markdown View 2 | Markdown View 3 |
+| :---: | :---: | :---: |
+| ![Markdown View 1](screenshots/md_view1.png) | ![Markdown View 2](screenshots/md_view2.png) | ![Markdown View 3](screenshots/md_view3.png) |
+
 ## Project Structure
 
 - `src/pilotmd.c` — Palm OS 2.0+ C application (document list, Markdown block/inline renderer, scrollbar, hardware PageUp/PageDown & tap paging)
