@@ -7,6 +7,7 @@ Compiles a directory of Markdown (*.md) files into a Palm OS PDB database
 """
 
 import argparse
+import datetime
 import os
 import re
 import struct
@@ -24,7 +25,7 @@ MAX_RECORD_SIZE = 60000         # Safe limit under Palm OS ~64KB record cap
 
 # PilotMD record format constants
 RECORD_MAGIC = b"PM"
-RECORD_VERSION = 1
+RECORD_VERSION = 2
 
 BLK_END = 0
 BLK_H1 = 1
@@ -304,15 +305,37 @@ def parse_markdown(content: str, fallback_title: str) -> Tuple[str, List[Tuple[i
     return doc_title, blocks
 
 
-def encode_record(title: str, blocks: List[Tuple[int, int, str]]) -> bytes:
-    """Serialize a parsed Markdown document into a PilotMD binary PDB record."""
+def file_created_date(path: Path) -> str:
+    """Return file creation date formatted in classic Palm OS Mail style (M/D/YY)."""
+    st = path.stat()
+    ts = getattr(st, "st_birthtime", None)
+    if not ts or ts <= 0:
+        ts = st.st_mtime
+    dt = datetime.datetime.fromtimestamp(ts)
+    return f"{dt.month}/{dt.day}/{dt.year % 100:02d}"
+
+
+def encode_record(title: str, blocks: List[Tuple[int, int, str]], date_str: str = "") -> bytes:
+    """Serialize a parsed Markdown document into a PilotMD v2 binary PDB record."""
     title_bytes = encode_palm(title[:63])  # Cap title to 63 bytes
+    date_bytes = encode_palm(date_str[:15])  # Cap date string to 15 bytes
     buf = bytearray()
 
-    # Header: magic(2), version(1), flags(1), titleLen(2), blockCount(2)
-    buf.extend(struct.pack(">2sBBHH", RECORD_MAGIC, RECORD_VERSION, 0, len(title_bytes), len(blocks)))
+    # Header: magic(2), version(1), dateLen(1), titleLen(2), blockCount(2)
+    buf.extend(
+        struct.pack(
+            ">2sBBHH",
+            RECORD_MAGIC,
+            RECORD_VERSION,
+            len(date_bytes),
+            len(title_bytes),
+            len(blocks),
+        )
+    )
     buf.extend(title_bytes)
-    buf.append(0)  # NUL terminator
+    buf.append(0)  # NUL terminator for title
+    buf.extend(date_bytes)
+    buf.append(0)  # NUL terminator for date
     if len(buf) % 2 != 0:
         buf.append(0)  # 2-byte alignment for m68k
 
@@ -327,7 +350,6 @@ def encode_record(title: str, blocks: List[Tuple[int, int, str]]) -> bytes:
         if len(buf) % 2 != 0:
             buf.append(0)  # 2-byte alignment
 
-    # Update actual block count in case we truncated near 60KB
     # Append BLK_END sentinel
     buf.extend(struct.pack(">BBH", BLK_END, 0, 0))
     return bytes(buf)
@@ -418,9 +440,13 @@ def inspect_pdb(pdb_path: Path) -> None:
 
     for i in range(num_records):
         rec = data[offsets[i] : offsets[i + 1]]
-        magic, rver, _flags, title_len, blk_count = struct.unpack(">2sBBHH", rec[:8])
+        magic, rver, date_len, title_len, blk_count = struct.unpack(">2sBBHH", rec[:8])
         title = rec[8 : 8 + title_len].decode("cp1252", errors="replace")
-        print(f"  [{i:2d}] {title!r} ({len(rec)} bytes, v{rver}, {blk_count} blocks, magic={magic!r})")
+        date_str = ""
+        if rver >= 2 and date_len > 0:
+            dstart = 8 + title_len + 1
+            date_str = rec[dstart : dstart + date_len].decode("cp1252", errors="replace")
+        print(f"  [{i:2d}] {title!r} ({date_str}, {len(rec)} bytes, v{rver}, {blk_count} blocks)")
 
 
 def collect_markdown_files(input_dir: Path) -> List[Path]:
@@ -481,10 +507,11 @@ def main() -> int:
         rel = path.relative_to(input_dir)
         fallback_title = rel.with_suffix("").as_posix()
         content = path.read_text(encoding="utf-8", errors="replace")
+        date_str = file_created_date(path)
         title, blocks = parse_markdown(content, fallback_title)
-        rec = encode_record(title, blocks)
+        rec = encode_record(title, blocks, date_str)
         records.append(rec)
-        print(f"  + {rel.as_posix()} -> {title!r} ({len(blocks)} blocks, {len(rec)} bytes)")
+        print(f"  + {rel.as_posix()} -> {title!r} [{date_str}] ({len(blocks)} blocks, {len(rec)} bytes)")
 
     build_pdb(args.name, records, output_path)
     print(f"Wrote {output_path} ({len(records)} document(s), {output_path.stat().st_size} bytes)")

@@ -8,7 +8,7 @@ NOFRAME
 MENUID MainMenuBar
 BEGIN
     TITLE "PilotMD"
-    LIST "" ID MainDocList AT (2 18 156 132) VISIBLEITEMS 12
+    LIST "" ID MainDocList AT (2 29 156 121) VISIBLEITEMS 11
 END
 
 MENU ID MainMenuBar
@@ -26,7 +26,7 @@ NOFRAME
 MENUID ReaderMenuBar
 BEGIN
     TITLE "PilotMD"
-    SCROLLBAR ID ReaderScrollBar AT (153 16 7 127) VALUE 0 MIN 0 MAX 0 PAGESIZE 10
+    SCROLLBAR ID ReaderScrollBar AT (153 20 7 122) VALUE 0 MIN 0 MAX 0 PAGESIZE 10
     BUTTON "Back" ID ReaderBackButton AT (2 146 36 12)
     BUTTON "<" ID ReaderPrevButton AT (122 146 16 12)
     BUTTON ">" ID ReaderNextButton AT (142 146 16 12)

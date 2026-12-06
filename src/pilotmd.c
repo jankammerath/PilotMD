@@ -20,7 +20,8 @@
 /* Binary record format constants (must match cli/pilotmd.py) */
 #define REC_MAGIC_0         'P'
 #define REC_MAGIC_1         'M'
-#define REC_VERSION         1
+#define REC_VERSION_V1      1
+#define REC_VERSION_V2      2
 
 #define BLK_END             0
 #define BLK_H1              1
@@ -38,11 +39,11 @@
 #define STYLE_ITALIC        0x03
 #define STYLE_CODE          0x04
 
-/* Reader viewport geometry (160x160 standard Palm screen) */
-#define VIEW_X              2
-#define VIEW_Y              16
-#define VIEW_W              149
-#define VIEW_H              127
+/* Reader viewport geometry (160x160 standard Palm screen, padded) */
+#define VIEW_X              6
+#define VIEW_Y              20
+#define VIEW_W              142
+#define VIEW_H              122
 
 #define FOOTER_X            40
 #define FOOTER_Y            147
@@ -343,7 +344,7 @@ static Boolean LoadDocument(AppState *st, UInt16 docIndex)
     }
 
     if (st->curRecPtr[0] != REC_MAGIC_0 || st->curRecPtr[1] != REC_MAGIC_1 ||
-        st->curRecPtr[2] != REC_VERSION) {
+        (st->curRecPtr[2] != REC_VERSION_V1 && st->curRecPtr[2] != REC_VERSION_V2)) {
         StrCopy(st->readerTitle, "Invalid Doc");
         return false;
     }
@@ -357,6 +358,10 @@ static Boolean LoadDocument(AppState *st, UInt16 docIndex)
     st->readerTitle[copyLen] = '\0';
 
     offset = (UInt16)(8 + titleLen + 1);
+    if (st->curRecPtr[2] >= REC_VERSION_V2) {
+        UInt8 dateLen = st->curRecPtr[3];
+        offset = (UInt16)(offset + dateLen + 1);
+    }
     if (offset & 1) {
         offset++;
     }
@@ -509,14 +514,11 @@ static void DrawReaderView(AppState *st)
     Int16 i;
     FontID oldFont;
 
-    r.topLeft.x = VIEW_X;
-    r.topLeft.y = VIEW_Y;
-    r.extent.x = VIEW_W;
-    r.extent.y = VIEW_H;
+    r.topLeft.x = 0;
+    r.topLeft.y = 15;
+    r.extent.x = 152;
+    r.extent.y = 130;
     WinEraseRectangle(&r, 0);
-
-    /* Separator line above bottom controls */
-    WinDrawLine(0, VIEW_Y + VIEW_H + 1, 159, VIEW_Y + VIEW_H + 1);
 
     if (!st->curRecPtr || st->lineCount == 0) {
         oldFont = FntSetFont(stdFont);
@@ -543,7 +545,6 @@ static void DrawReaderView(AppState *st)
             UInt16 rem = le->length;
             UInt8 style = le->startStyle;
             Coord x = (Coord)(VIEW_X + le->indent);
-            Boolean isLastLineOfBlock;
 
             if (le->blockType == BLK_QUOTE) {
                 WinDrawLine(VIEW_X + 2, y, VIEW_X + 2, (Coord)(lineBottom - 1));
@@ -581,15 +582,6 @@ static void DrawReaderView(AppState *st)
                     p += runLen;
                     rem -= runLen;
                 }
-            }
-
-            isLastLineOfBlock = (Boolean)(i + 1 >= (Int16)st->lineCount ||
-                                          st->lines[i + 1].blockType != le->blockType ||
-                                          st->lines[i + 1].offset != (UInt16)(le->offset + le->length));
-            if (isLastLineOfBlock && le->blockType == BLK_H1) {
-                WinDrawLine(VIEW_X, (Coord)(lineBottom - 2), (Coord)(VIEW_X + VIEW_W - 1), (Coord)(lineBottom - 2));
-            } else if (isLastLineOfBlock && le->blockType == BLK_H2) {
-                WinDrawLine(VIEW_X, (Coord)(lineBottom - 1), (Coord)(VIEW_X + VIEW_W - 1), (Coord)(lineBottom - 1));
             }
         }
 
@@ -657,13 +649,53 @@ static void DocListDrawItem(Int16 itemNum, RectangleType *bounds, Char **itemsTe
     }
 
     oldFont = FntSetFont(stdFont);
-    if (rec[0] == REC_MAGIC_0 && rec[1] == REC_MAGIC_1 && rec[2] == REC_VERSION) {
+    if (rec[0] == REC_MAGIC_0 && rec[1] == REC_MAGIC_1 &&
+        (rec[2] == REC_VERSION_V1 || rec[2] == REC_VERSION_V2)) {
+        const Char *titlePtr = (const Char *)(rec + 8);
+        const Char *datePtr = NULL;
+        UInt8 dateLen = 0;
+        Int16 dateW = 0;
+        Int16 ellipW = 0;
+
         titleLen = ReadU16(rec + 4);
-        maxW = (Int16)(bounds->extent.x - 4);
+        if (rec[2] >= REC_VERSION_V2) {
+            dateLen = rec[3];
+            if (dateLen > 0) {
+                datePtr = (const Char *)(rec + 8 + titleLen + 1);
+                dateW = FntCharsWidth(datePtr, (Int16)dateLen);
+            }
+        }
+
+        /* Mail-style right-aligned creation date */
+        if (datePtr && dateLen > 0) {
+            WinDrawChars(datePtr, (Int16)dateLen,
+                         (Coord)(bounds->topLeft.x + bounds->extent.x - 2 - dateW),
+                         bounds->topLeft.y);
+        }
+
+        /* Left-aligned document title, truncated cleanly before date column */
+        maxW = (Int16)(bounds->extent.x - 4 - (dateW > 0 ? (dateW + 6) : 0));
+        if (maxW < 20) {
+            maxW = 20;
+        }
         drawLen = (Int16)titleLen;
-        FntCharsInWidth((const Char *)(rec + 8), &maxW, &drawLen, &fits);
-        WinDrawChars((const Char *)(rec + 8), drawLen,
-                     (Coord)(bounds->topLeft.x + 2), bounds->topLeft.y);
+        FntCharsInWidth(titlePtr, &maxW, &drawLen, &fits);
+        if (!fits && drawLen > 0) {
+            Int16 truncW;
+            ellipW = FntCharsWidth("...", 3);
+            truncW = (Int16)(bounds->extent.x - 4 - (dateW > 0 ? (dateW + 6) : 0) - ellipW);
+            if (truncW > 0) {
+                drawLen = (Int16)titleLen;
+                FntCharsInWidth(titlePtr, &truncW, &drawLen, &fits);
+                WinDrawChars(titlePtr, drawLen,
+                             (Coord)(bounds->topLeft.x + 2), bounds->topLeft.y);
+                WinDrawChars("...", 3,
+                             (Coord)(bounds->topLeft.x + 2 + truncW), bounds->topLeft.y);
+            }
+        } else {
+            WinDrawChars(titlePtr, drawLen,
+                         (Coord)(bounds->topLeft.x + 2), bounds->topLeft.y);
+        }
     } else {
         WinDrawChars("(Invalid record)", 16,
                      (Coord)(bounds->topLeft.x + 2), bounds->topLeft.y);
@@ -671,6 +703,19 @@ static void DocListDrawItem(Int16 itemNum, RectangleType *bounds, Char **itemsTe
     FntSetFont(oldFont);
 
     MemHandleUnlock(h);
+}
+
+static void DrawMainListHeader(void)
+{
+    FontID oldFont;
+    Int16 dateHdrW;
+
+    oldFont = FntSetFont(boldFont);
+    WinDrawChars("Title", 5, 4, 16);
+    dateHdrW = FntCharsWidth("Date", 4);
+    WinDrawChars("Date", 4, (Coord)(156 - dateHdrW), 16);
+    FntSetFont(oldFont);
+    WinDrawLine(0, 27, 159, 27);
 }
 
 static void RefreshMainForm(AppState *st, FormType *frm)
@@ -683,6 +728,7 @@ static void RefreshMainForm(AppState *st, FormType *frm)
     LstSetDrawFunction(lst, DocListDrawItem);
     LstSetListChoices(lst, NULL, (Int16)st->docCount);
     FrmDrawForm(frm);
+    DrawMainListHeader();
 
     if (st->docCount > 0) {
         LstSetSelection(lst, (Int16)((st->currentDoc < st->docCount) ? st->currentDoc : 0));
