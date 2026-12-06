@@ -449,6 +449,26 @@ static void UpdateReaderScrollBar(AppState *st, FormType *frm)
     SclSetScrollBar(scl, st->topLine, 0, maxScroll, pageSize);
 }
 
+/* Integer percentage helper (avoids libgcc 32-bit __divsi3 non-PIC call) */
+static Int16 CalcPercent(Int16 num, Int16 den)
+{
+    UInt32 n;
+    Int16 pct = 0;
+
+    if (den <= 0 || num <= 0) {
+        return 0;
+    }
+    if (num >= den) {
+        return 100;
+    }
+    n = (UInt32)num * 100UL;
+    while (n >= (UInt32)den) {
+        n -= (UInt32)den;
+        pct++;
+    }
+    return pct;
+}
+
 /* Render footer status between Back and < buttons */
 static void DrawReaderFooter(AppState *st)
 {
@@ -469,7 +489,7 @@ static void DrawReaderFooter(AppState *st)
     if (maxScroll <= 0) {
         StrPrintF(buf, "%u/%u", (UInt16)(st->currentDoc + 1), st->docCount);
     } else {
-        pct = (Int16)(((Int32)st->topLine * 100L) / (Int32)maxScroll);
+        pct = CalcPercent(st->topLine, maxScroll);
         StrPrintF(buf, "%u/%u (%d%%)", (UInt16)(st->currentDoc + 1), st->docCount, pct);
     }
 
@@ -662,13 +682,13 @@ static void RefreshMainForm(AppState *st, FormType *frm)
     lst = (ListType *)FrmGetObjectPtr(frm, FrmGetObjectIndex(frm, MainDocList));
     LstSetDrawFunction(lst, DocListDrawItem);
     LstSetListChoices(lst, NULL, (Int16)st->docCount);
+    FrmDrawForm(frm);
+
     if (st->docCount > 0) {
         LstSetSelection(lst, (Int16)((st->currentDoc < st->docCount) ? st->currentDoc : 0));
     } else {
         LstSetSelection(lst, noListSelection);
     }
-
-    FrmDrawForm(frm);
 
     if (st->docCount == 0) {
         r.topLeft.x = 4;

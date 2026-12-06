@@ -63,9 +63,8 @@ compile_palm_docker_native() {
     printf '\x00\x00\x00\x28\x00\x00\x00\x00\x00\x00\x00\x08\x00\x00\x00\x20\x00\x00\x3f\x3c\x00\x01\xa9\xf0' \
         > "$BUILD_DIR/code0000.bin"
 
-    # Standard Palm OS data 0 resource (empty RLE-compressed globals: required by SysAppStartup)
-    printf '\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00' \
-        > "$BUILD_DIR/data0000.bin"
+    # Standard Palm OS data 0 resource (32 zero bytes: empty RLE globals + xref tables)
+    dd if=/dev/zero of="$BUILD_DIR/data0000.bin" bs=32 count=1 2>/dev/null
 
     # Wrapper RCP to bundle code 0, code 1, data 0, and pref 0 into the final PRC
     cat > "$BUILD_DIR/pilotmd_ro.rcp" <<'EOF'
