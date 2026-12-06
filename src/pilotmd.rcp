@@ -2,6 +2,8 @@
 
 VERSION ID 1 "1.0"
 APPLICATIONICONNAME ID 1000 "PilotMD"
+ICON "icon.bmp"
+SMALLICON "icon_small.bmp"
 
 FORM ID MainForm AT (0 0 160 160)
 NOFRAME
