@@ -33,18 +33,15 @@ python3 cli/pilotmd.py --inspect PilotMD-Docs.pdb
 
 ### 2. Build the Palm OS App (`PilotMD.prc`)
 
-Install the Palm OS toolchain natively on macOS via Homebrew:
-
-```bash
-brew tap jichu4n/palm-os
-brew install prc-tools pilrc palm-os-sdk
-```
-
-Or have Docker Desktop running (the script falls back to `knickish/palm_docker:latest`), then run:
+Start Docker Desktop and run:
 
 ```bash
 ./make-prc.sh
 ```
+
+`make-prc.sh` uses local `prc-tools` (`m68k-palmos-gcc`, `pilrc`, `build-prc`) if installed, or automatically falls back to Docker (`knickish/palm_docker:latest` with `--platform linux/amd64`, which runs on Apple Silicon via Rosetta/emulation).
+
+> Note: `jichu4n/palm-os/prc-tools` on Homebrew targets Intel macOS (`i686-apple-darwin`) and does not build natively on Apple Silicon — use Docker on M-series Macs.
 
 ### 3. Sync to Palm Pilot / Emulator
 
