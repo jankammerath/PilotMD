@@ -1,0 +1,495 @@
+#!/usr/bin/env python3
+"""
+PilotMD Companion CLI
+
+Compiles a directory of Markdown (*.md) files into a Palm OS PDB database
+(Creator: 'PlMD', Type: 'DATA') readable by the PilotMD Palm OS 2.0+ app.
+"""
+
+import argparse
+import os
+import re
+import struct
+import sys
+import time
+from pathlib import Path
+from typing import List, Tuple
+
+# Palm OS PDB constants
+PDB_CREATOR = b"PlMD"
+PDB_TYPE = b"DATA"
+PDB_ATTR_BACKUP = 0x0008
+PALM_EPOCH_OFFSET = 2082844800  # Seconds between 1904-01-01 and 1970-01-01
+MAX_RECORD_SIZE = 60000         # Safe limit under Palm OS ~64KB record cap
+
+# PilotMD record format constants
+RECORD_MAGIC = b"PM"
+RECORD_VERSION = 1
+
+BLK_END = 0
+BLK_H1 = 1
+BLK_H2 = 2
+BLK_H3 = 3
+BLK_PARA = 4
+BLK_BULLET = 5
+BLK_QUOTE = 6
+BLK_CODE = 7
+BLK_HR = 8
+BLK_BLANK = 9
+
+STYLE_NORMAL = "\x01"
+STYLE_BOLD = "\x02"
+STYLE_ITALIC = "\x03"
+STYLE_CODE = "\x04"
+
+BLOCK_NAMES = {
+    BLK_END: "END",
+    BLK_H1: "H1",
+    BLK_H2: "H2",
+    BLK_H3: "H3",
+    BLK_PARA: "PARA",
+    BLK_BULLET: "BULLET",
+    BLK_QUOTE: "QUOTE",
+    BLK_CODE: "CODE",
+    BLK_HR: "HR",
+    BLK_BLANK: "BLANK",
+}
+
+# Unicode replacements for characters outside CP1252
+UNICODE_FALLBACKS = {
+    "\u2014": "--",   # em dash (also in cp1252, kept readable)
+    "\u2013": "-",    # en dash
+    "\u2018": "'",    # left single quote
+    "\u2019": "'",    # right single quote
+    "\u201c": '"',    # left double quote
+    "\u201d": '"',    # right double quote
+    "\u2026": "...",  # ellipsis
+    "\u00a0": " ",    # nbsp
+    "\u2192": "->",   # right arrow
+    "\u2190": "<-",   # left arrow
+    "\u2194": "<->",  # left-right arrow
+    "\u2713": "[x]",  # checkmark
+    "\u2714": "[x]",
+    "\u2717": "[ ]",  # ballot x
+    "\u2610": "[ ]",  # empty checkbox
+    "\u2611": "[x]",  # checked checkbox
+}
+
+
+def sanitize_text(text: str) -> str:
+    """Normalize Unicode and strip control characters (preserving style codes)."""
+    for src, dst in UNICODE_FALLBACKS.items():
+        text = text.replace(src, dst)
+    text = text.replace("\t", "  ")
+    # Strip any raw control characters other than our style codes (0x01-0x04)
+    cleaned = []
+    for ch in text:
+        code = ord(ch)
+        if code >= 0x20 or code in (1, 2, 3, 4):
+            cleaned.append(ch)
+    return "".join(cleaned)
+
+
+def encode_palm(text: str) -> bytes:
+    """Encode text to CP1252 (Palm OS Latin-1/Windows-1252 character set)."""
+    text = sanitize_text(text)
+    return text.encode("cp1252", errors="replace")
+
+
+def parse_inline(text: str) -> str:
+    """
+    Convert Markdown inline formatting into PilotMD inline style escape codes:
+      **bold** / __bold__       -> STYLE_BOLD ... STYLE_NORMAL
+      *italic* / _italic_       -> STYLE_ITALIC ... STYLE_NORMAL
+      `code`                    -> STYLE_CODE ... STYLE_NORMAL
+      [label](url)              -> label (url) or label
+      ![alt](src)               -> [Image: alt]
+    """
+    # Strip any stray control chars from source text first
+    text = "".join(ch for ch in text if ord(ch) >= 0x20 or ch == "\t")
+
+    # Images: ![alt](url) -> [Image: alt]
+    text = re.sub(
+        r"!\[([^\]]*)\]\([^)]+\)",
+        lambda m: f"[Image: {m.group(1)}]" if m.group(1) else "[Image]",
+        text,
+    )
+
+    # Links: [text](url) -> text
+    text = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r"\1", text)
+
+    # Tokenize inline code first so markdown inside backticks is untouched
+    parts = re.split(r"(`[^`]+`)", text)
+    out = []
+    for part in parts:
+        if len(part) >= 2 and part.startswith("`") and part.endswith("`"):
+            inner = part[1:-1]
+            out.append(f"{STYLE_CODE}{inner}{STYLE_NORMAL}")
+        else:
+            # Bold+italic ***text***
+            seg = re.sub(
+                r"\*\*\*([^*]+)\*\*\*",
+                lambda m: f"{STYLE_BOLD}{m.group(1)}{STYLE_NORMAL}",
+                part,
+            )
+            # Bold **text** or __text__
+            seg = re.sub(
+                r"\*\*([^*]+)\*\*",
+                lambda m: f"{STYLE_BOLD}{m.group(1)}{STYLE_NORMAL}",
+                seg,
+            )
+            seg = re.sub(
+                r"(?<!\w)__([^_]+)__(?!\w)",
+                lambda m: f"{STYLE_BOLD}{m.group(1)}{STYLE_NORMAL}",
+                seg,
+            )
+            # Italic *text* or _text_
+            seg = re.sub(
+                r"(?<!\*)\*([^*]+)\*(?!\*)",
+                lambda m: f"{STYLE_ITALIC}{m.group(1)}{STYLE_NORMAL}",
+                seg,
+            )
+            seg = re.sub(
+                r"(?<!\w)_([^_]+)_(?!\w)",
+                lambda m: f"{STYLE_ITALIC}{m.group(1)}{STYLE_NORMAL}",
+                seg,
+            )
+            # Strikethrough ~~text~~
+            seg = re.sub(r"~~([^~]+)~~", r"\1", seg)
+            # Unescape backslash-escaped punctuation
+            seg = re.sub(r"\\([\\`*_{}\[\]()#+\-.!])", r"\1", seg)
+            out.append(seg)
+
+    return "".join(out)
+
+
+def parse_markdown(content: str, fallback_title: str) -> Tuple[str, List[Tuple[int, int, str]]]:
+    """
+    Parse Markdown source into (title, blocks).
+    Each block is (block_type, indent_px, styled_text).
+    """
+    lines = content.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    blocks: List[Tuple[int, int, str]] = []
+    doc_title = fallback_title
+    found_h1 = False
+
+    in_code = False
+    para_buf: List[str] = []
+
+    def flush_para():
+        nonlocal para_buf
+        if para_buf:
+            joined = " ".join(s.strip() for s in para_buf if s.strip())
+            if joined:
+                blocks.append((BLK_PARA, 0, parse_inline(joined)))
+            para_buf = []
+
+    i = 0
+    while i < len(lines):
+        raw = lines[i]
+        stripped = raw.strip()
+
+        # Fenced code block
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            flush_para()
+            in_code = not in_code
+            if not in_code:
+                blocks.append((BLK_BLANK, 0, ""))
+            i += 1
+            continue
+
+        if in_code:
+            blocks.append((BLK_CODE, 4, raw.replace("\t", "  ")))
+            i += 1
+            continue
+
+        # Blank line
+        if not stripped:
+            flush_para()
+            if blocks and blocks[-1][0] != BLK_BLANK:
+                blocks.append((BLK_BLANK, 0, ""))
+            i += 1
+            continue
+
+        # Horizontal rule
+        if re.match(r"^([-*_])(\s*\1){2,}$", stripped):
+            flush_para()
+            blocks.append((BLK_HR, 0, ""))
+            i += 1
+            continue
+
+        # ATX Headings (#, ##, ###, ...)
+        m_head = re.match(r"^(#{1,6})\s+(.*?)(?:\s+#+)?$", stripped)
+        if m_head:
+            flush_para()
+            level = len(m_head.group(1))
+            htext = m_head.group(2).strip()
+            plain_title = re.sub(r"[`*_~]", "", htext).strip()
+            if level == 1 and not found_h1 and plain_title:
+                doc_title = plain_title
+                found_h1 = True
+            btype = BLK_H1 if level == 1 else (BLK_H2 if level == 2 else BLK_H3)
+            blocks.append((btype, 0, parse_inline(htext)))
+            i += 1
+            continue
+
+        # Blockquote
+        if stripped.startswith(">"):
+            flush_para()
+            qtext = re.sub(r"^>\s?", "", stripped)
+            blocks.append((BLK_QUOTE, 8, parse_inline(qtext)))
+            i += 1
+            continue
+
+        # Unordered list item (-, *, +) and task lists (- [ ] / - [x])
+        m_ul = re.match(r"^(\s*)[-*+]\s+(.*)$", raw)
+        if m_ul:
+            flush_para()
+            depth = min(len(m_ul.group(1)) // 2, 3)
+            item_text = m_ul.group(2).strip()
+            # Handle task list checkboxes
+            if item_text.startswith("[ ] "):
+                prefix = "[ ] "
+                item_text = item_text[4:]
+            elif item_text.startswith("[x] ") or item_text.startswith("[X] "):
+                prefix = "[x] "
+                item_text = item_text[4:]
+            else:
+                # CP1252 bullet char (0x95 = U+2022)
+                prefix = "\u2022 "
+            indent = depth * 8
+            blocks.append((BLK_BULLET, indent, prefix + parse_inline(item_text)))
+            i += 1
+            continue
+
+        # Ordered list item (1. item)
+        m_ol = re.match(r"^(\s*)(\d+)\.\s+(.*)$", raw)
+        if m_ol:
+            flush_para()
+            depth = min(len(m_ol.group(1)) // 2, 3)
+            num = m_ol.group(2)
+            item_text = m_ol.group(3).strip()
+            indent = depth * 8
+            blocks.append((BLK_BULLET, indent, f"{num}. " + parse_inline(item_text)))
+            i += 1
+            continue
+
+        # Setext H1/H2 underline
+        if para_buf and re.match(r"^={3,}$", stripped):
+            htext = " ".join(s.strip() for s in para_buf)
+            para_buf = []
+            if not found_h1:
+                doc_title = re.sub(r"[`*_~]", "", htext).strip() or doc_title
+                found_h1 = True
+            blocks.append((BLK_H1, 0, parse_inline(htext)))
+            i += 1
+            continue
+        if para_buf and re.match(r"^-{3,}$", stripped):
+            htext = " ".join(s.strip() for s in para_buf)
+            para_buf = []
+            blocks.append((BLK_H2, 0, parse_inline(htext)))
+            i += 1
+            continue
+
+        # Regular paragraph line
+        para_buf.append(raw)
+        i += 1
+
+    flush_para()
+
+    # Trim trailing blank blocks
+    while blocks and blocks[-1][0] == BLK_BLANK:
+        blocks.pop()
+
+    return doc_title, blocks
+
+
+def encode_record(title: str, blocks: List[Tuple[int, int, str]]) -> bytes:
+    """Serialize a parsed Markdown document into a PilotMD binary PDB record."""
+    title_bytes = encode_palm(title[:63])  # Cap title to 63 bytes
+    buf = bytearray()
+
+    # Header: magic(2), version(1), flags(1), titleLen(2), blockCount(2)
+    buf.extend(struct.pack(">2sBBHH", RECORD_MAGIC, RECORD_VERSION, 0, len(title_bytes), len(blocks)))
+    buf.extend(title_bytes)
+    buf.append(0)  # NUL terminator
+    if len(buf) % 2 != 0:
+        buf.append(0)  # 2-byte alignment for m68k
+
+    for btype, indent, text in blocks:
+        text_bytes = encode_palm(text)
+        # Ensure we don't overflow Palm OS record size limit
+        if len(buf) + 4 + len(text_bytes) + 6 > MAX_RECORD_SIZE:
+            break
+        buf.extend(struct.pack(">BBH", btype, indent & 0xFF, len(text_bytes)))
+        buf.extend(text_bytes)
+        buf.append(0)  # NUL terminator
+        if len(buf) % 2 != 0:
+            buf.append(0)  # 2-byte alignment
+
+    # Update actual block count in case we truncated near 60KB
+    # Append BLK_END sentinel
+    buf.extend(struct.pack(">BBH", BLK_END, 0, 0))
+    return bytes(buf)
+
+
+def build_pdb(db_name: str, records: List[bytes], output_path: Path) -> None:
+    """Write a Palm OS PDB file containing the given list of binary records."""
+    name_bytes = encode_palm(db_name)[:31]
+    name_field = name_bytes.ljust(32, b"\x00")
+
+    now_palm = int(time.time()) + PALM_EPOCH_OFFSET
+    num_records = len(records)
+
+    # 78-byte PDB header
+    header = struct.pack(
+        ">32sHHIIIIII4s4sIIH",
+        name_field,
+        PDB_ATTR_BACKUP,
+        1,              # version
+        now_palm,       # creationDate
+        now_palm,       # modificationDate
+        0,              # lastBackupDate
+        0,              # modificationNumber
+        0,              # appInfoID
+        0,              # sortInfoID
+        PDB_TYPE,       # type ('DATA')
+        PDB_CREATOR,    # creator ('PlMD')
+        0,              # uniqueIDSeed
+        0,              # nextRecordListID
+        num_records,    # numberOfRecords
+    )
+    assert len(header) == 78
+
+    # Record entry list starts right after 78-byte header, followed by 2-byte gap
+    data_offset = 78 + (num_records * 8) + 2
+    entry_list = bytearray()
+    for idx, rec in enumerate(records):
+        unique_id = idx + 1
+        uid_bytes = struct.pack(">I", unique_id)[1:]  # 3-byte big-endian
+        entry_list.extend(struct.pack(">IB", data_offset, 0))
+        entry_list.extend(uid_bytes)
+        data_offset += len(rec)
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(output_path, "wb") as f:
+        f.write(header)
+        f.write(entry_list)
+        f.write(b"\x00\x00")
+        for rec in records:
+            f.write(rec)
+
+
+def inspect_pdb(pdb_path: Path) -> None:
+    """Inspect a PilotMD PDB file and print its metadata and record summary."""
+    data = pdb_path.read_bytes()
+    if len(data) < 78:
+        raise ValueError("File is too small to be a valid PDB")
+
+    (
+        name_raw,
+        attrs,
+        version,
+        ctime,
+        mtime,
+        _btime,
+        _modnum,
+        _appinfo,
+        _sortinfo,
+        db_type,
+        creator,
+        _uid_seed,
+        _next_id,
+        num_records,
+    ) = struct.unpack(">32sHHIIIIII4s4sIIH", data[:78])
+
+    name = name_raw.split(b"\x00", 1)[0].decode("cp1252", errors="replace")
+    print(f"PDB: {pdb_path}")
+    print(f"  Name:    {name}")
+    print(f"  Type:    {db_type.decode('ascii', errors='replace')}  Creator: {creator.decode('ascii', errors='replace')}")
+    print(f"  Attrs:   0x{attrs:04x}  Version: {version}  Records: {num_records}")
+
+    offsets = []
+    for i in range(num_records):
+        pos = 78 + i * 8
+        off = struct.unpack(">I", data[pos : pos + 4])[0]
+        offsets.append(off)
+    offsets.append(len(data))
+
+    for i in range(num_records):
+        rec = data[offsets[i] : offsets[i + 1]]
+        magic, rver, _flags, title_len, blk_count = struct.unpack(">2sBBHH", rec[:8])
+        title = rec[8 : 8 + title_len].decode("cp1252", errors="replace")
+        print(f"  [{i:2d}] {title!r} ({len(rec)} bytes, v{rver}, {blk_count} blocks, magic={magic!r})")
+
+
+def collect_markdown_files(input_dir: Path) -> List[Path]:
+    """Recursively find all *.md / *.markdown files in input_dir, sorted."""
+    if not input_dir.exists():
+        raise FileNotFoundError(f"Input directory not found: {input_dir}")
+    files = [
+        p
+        for p in input_dir.rglob("*")
+        if p.is_file() and p.suffix.lower() in (".md", ".markdown")
+    ]
+    files.sort(key=lambda p: p.relative_to(input_dir).as_posix().lower())
+    return files
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Compile Markdown files into a Palm OS PDB for PilotMD."
+    )
+    parser.add_argument(
+        "-i",
+        "--input",
+        default="markdown",
+        help="Input directory containing Markdown files (default: markdown)",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        default="PilotMD-Docs.pdb",
+        help="Output PDB file path (default: PilotMD-Docs.pdb)",
+    )
+    parser.add_argument(
+        "-n",
+        "--name",
+        default="PilotMD-Docs",
+        help="Palm OS database name, max 31 chars (default: PilotMD-Docs)",
+    )
+    parser.add_argument(
+        "--inspect",
+        metavar="PDB_FILE",
+        help="Inspect an existing PilotMD PDB file instead of building",
+    )
+    args = parser.parse_args()
+
+    if args.inspect:
+        inspect_pdb(Path(args.inspect))
+        return 0
+
+    input_dir = Path(args.input)
+    output_path = Path(args.output)
+    md_files = collect_markdown_files(input_dir)
+
+    if not md_files:
+        print(f"Warning: No .md files found in {input_dir}", file=sys.stderr)
+
+    records: List[bytes] = []
+    for path in md_files:
+        rel = path.relative_to(input_dir)
+        fallback_title = rel.with_suffix("").as_posix()
+        content = path.read_text(encoding="utf-8", errors="replace")
+        title, blocks = parse_markdown(content, fallback_title)
+        rec = encode_record(title, blocks)
+        records.append(rec)
+        print(f"  + {rel.as_posix()} -> {title!r} ({len(blocks)} blocks, {len(rec)} bytes)")
+
+    build_pdb(args.name, records, output_path)
+    print(f"Wrote {output_path} ({len(records)} document(s), {output_path.stat().st_size} bytes)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

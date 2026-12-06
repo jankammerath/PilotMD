@@ -1,0 +1,64 @@
+#include "pilotmd_rsc.h"
+
+VERSION ID 1 "1.0"
+APPLICATIONICONNAME ID 1000 "PilotMD"
+
+FORM ID MainForm AT (0 0 160 160)
+NOFRAME
+MENUID MainMenuBar
+BEGIN
+    TITLE "PilotMD"
+    LIST "" ID MainDocList AT (2 18 156 132) VISIBLEITEMS 12
+END
+
+MENU ID MainMenuBar
+BEGIN
+    PULLDOWN "File"
+    BEGIN
+        MENUITEM "Refresh List" ID MainMenuRefresh "R"
+        MENUITEM SEPARATOR
+        MENUITEM "About PilotMD" ID MainMenuAbout
+    END
+END
+
+FORM ID ReaderForm AT (0 0 160 160)
+NOFRAME
+MENUID ReaderMenuBar
+BEGIN
+    TITLE "PilotMD"
+    SCROLLBAR ID ReaderScrollBar AT (153 16 7 127) VALUE 0 MIN 0 MAX 0 PAGESIZE 10
+    BUTTON "Back" ID ReaderBackButton AT (2 146 36 12)
+    BUTTON "<" ID ReaderPrevButton AT (122 146 16 12)
+    BUTTON ">" ID ReaderNextButton AT (142 146 16 12)
+END
+
+MENU ID ReaderMenuBar
+BEGIN
+    PULLDOWN "Go"
+    BEGIN
+        MENUITEM "Top of Document" ID ReaderMenuTop "T"
+        MENUITEM "Bottom of Document" ID ReaderMenuBottom "B"
+        MENUITEM SEPARATOR
+        MENUITEM "Document List" ID ReaderMenuList "L"
+    END
+    PULLDOWN "Help"
+    BEGIN
+        MENUITEM "About PilotMD" ID ReaderMenuAbout
+    END
+END
+
+ALERT ID AboutAlert
+INFORMATION
+BEGIN
+    TITLE "About PilotMD"
+    MESSAGE "PilotMD 1.0\nMarkdown Reader for Palm OS 2.0+\n\nDatabase: PilotMD-Docs (PlMD)\nDocuments loaded: ^1"
+    BUTTONS "OK"
+END
+
+ALERT ID RomIncompatibleAlert
+ERROR
+BEGIN
+    TITLE "System Incompatible"
+    MESSAGE "PilotMD requires Palm OS 2.0 or later."
+    BUTTONS "OK"
+END

@@ -1,0 +1,21 @@
+# Build artifacts
+build/
+*.prc
+*.pdb
+*.o
+*.bin
+*.grc
+*.ro
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# OS & Editors
+.DS_Store
+*.swp
+*~
+.vscode/
+.idea/
