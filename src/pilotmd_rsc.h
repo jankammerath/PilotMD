@@ -6,7 +6,7 @@
 #define ReaderForm              2000
 
 /* MainForm controls */
-#define MainDocList             1001
+#define MainScrollBar           1001
 
 /* MainForm menu */
 #define MainMenuBar             1100

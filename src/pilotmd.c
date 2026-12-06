@@ -39,6 +39,14 @@
 #define STYLE_ITALIC        0x03
 #define STYLE_CODE          0x04
 
+/* MainForm Mail-style borderless list geometry */
+#define LIST_X              0
+#define LIST_Y              29
+#define LIST_W              151
+#define LIST_ROW_H          11
+#define LIST_VISIBLE_ROWS   11
+#define LIST_H              (LIST_ROW_H * LIST_VISIBLE_ROWS)
+
 /* Reader viewport geometry (160x160 standard Palm screen, padded) */
 #define VIEW_X              6
 #define VIEW_Y              20
@@ -66,6 +74,7 @@ typedef struct {
     DmOpenRef    db;
     UInt16       docCount;
     UInt16       currentDoc;
+    Int16        listTop;
 
     MemHandle    curRecHandle;
     const UInt8 *curRecPtr;
@@ -619,12 +628,11 @@ static void ShowAboutAlert(AppState *st)
 }
 
 /* =========================================================================
- * MainForm (Document List)
+ * MainForm (Borderless Mail-Style Document List)
  * ========================================================================= */
 
-static void DocListDrawItem(Int16 itemNum, RectangleType *bounds, Char **itemsText)
+static void DrawDocRow(AppState *st, UInt16 docIdx, Coord y)
 {
-    AppState *st = GetState();
     MemHandle h;
     const UInt8 *rec;
     UInt16 titleLen;
@@ -633,13 +641,11 @@ static void DocListDrawItem(Int16 itemNum, RectangleType *bounds, Char **itemsTe
     Boolean fits;
     FontID oldFont;
 
-    (void)itemsText;
-
-    if (!st || !st->db || itemNum < 0 || (UInt16)itemNum >= st->docCount) {
+    if (!st->db || docIdx >= st->docCount) {
         return;
     }
 
-    h = DmQueryRecord(st->db, (UInt16)itemNum);
+    h = DmQueryRecord(st->db, docIdx);
     if (!h) {
         return;
     }
@@ -669,12 +675,11 @@ static void DocListDrawItem(Int16 itemNum, RectangleType *bounds, Char **itemsTe
         /* Mail-style right-aligned creation date */
         if (datePtr && dateLen > 0) {
             WinDrawChars(datePtr, (Int16)dateLen,
-                         (Coord)(bounds->topLeft.x + bounds->extent.x - 2 - dateW),
-                         bounds->topLeft.y);
+                         (Coord)(LIST_X + LIST_W - 2 - dateW), y);
         }
 
         /* Left-aligned document title, truncated cleanly before date column */
-        maxW = (Int16)(bounds->extent.x - 4 - (dateW > 0 ? (dateW + 6) : 0));
+        maxW = (Int16)(LIST_W - 4 - (dateW > 0 ? (dateW + 6) : 0));
         if (maxW < 20) {
             maxW = 20;
         }
@@ -683,22 +688,18 @@ static void DocListDrawItem(Int16 itemNum, RectangleType *bounds, Char **itemsTe
         if (!fits && drawLen > 0) {
             Int16 truncW;
             ellipW = FntCharsWidth("...", 3);
-            truncW = (Int16)(bounds->extent.x - 4 - (dateW > 0 ? (dateW + 6) : 0) - ellipW);
+            truncW = (Int16)(LIST_W - 4 - (dateW > 0 ? (dateW + 6) : 0) - ellipW);
             if (truncW > 0) {
                 drawLen = (Int16)titleLen;
                 FntCharsInWidth(titlePtr, &truncW, &drawLen, &fits);
-                WinDrawChars(titlePtr, drawLen,
-                             (Coord)(bounds->topLeft.x + 2), bounds->topLeft.y);
-                WinDrawChars("...", 3,
-                             (Coord)(bounds->topLeft.x + 2 + truncW), bounds->topLeft.y);
+                WinDrawChars(titlePtr, drawLen, (Coord)(LIST_X + 2), y);
+                WinDrawChars("...", 3, (Coord)(LIST_X + 2 + truncW), y);
             }
         } else {
-            WinDrawChars(titlePtr, drawLen,
-                         (Coord)(bounds->topLeft.x + 2), bounds->topLeft.y);
+            WinDrawChars(titlePtr, drawLen, (Coord)(LIST_X + 2), y);
         }
     } else {
-        WinDrawChars("(Invalid record)", 16,
-                     (Coord)(bounds->topLeft.x + 2), bounds->topLeft.y);
+        WinDrawChars("(Invalid record)", 16, (Coord)(LIST_X + 2), y);
     }
     FntSetFont(oldFont);
 
@@ -711,44 +712,88 @@ static void DrawMainListHeader(void)
     Int16 dateHdrW;
 
     oldFont = FntSetFont(boldFont);
-    WinDrawChars("Title", 5, 4, 16);
+    WinDrawChars("Title", 5, 2, 16);
     dateHdrW = FntCharsWidth("Date", 4);
-    WinDrawChars("Date", 4, (Coord)(156 - dateHdrW), 16);
+    WinDrawChars("Date", 4, (Coord)(LIST_X + LIST_W - 2 - dateHdrW), 16);
     FntSetFont(oldFont);
     WinDrawLine(0, 27, 159, 27);
 }
 
-static void RefreshMainForm(AppState *st, FormType *frm)
+static void UpdateMainScrollBar(AppState *st, FormType *frm)
 {
-    ListType *lst;
-    RectangleType r;
-    FontID oldFont;
+    ScrollBarType *scl;
+    Int16 maxScroll = 0;
 
-    lst = (ListType *)FrmGetObjectPtr(frm, FrmGetObjectIndex(frm, MainDocList));
-    LstSetDrawFunction(lst, DocListDrawItem);
-    LstSetListChoices(lst, NULL, (Int16)st->docCount);
-    FrmDrawForm(frm);
-    DrawMainListHeader();
-
-    if (st->docCount > 0) {
-        LstSetSelection(lst, (Int16)((st->currentDoc < st->docCount) ? st->currentDoc : 0));
-    } else {
-        LstSetSelection(lst, noListSelection);
+    if (st->docCount > LIST_VISIBLE_ROWS) {
+        maxScroll = (Int16)(st->docCount - LIST_VISIBLE_ROWS);
+    }
+    if (st->listTop > maxScroll) {
+        st->listTop = maxScroll;
+    }
+    if (st->listTop < 0) {
+        st->listTop = 0;
     }
 
-    if (st->docCount == 0) {
-        r.topLeft.x = 4;
-        r.topLeft.y = 44;
-        r.extent.x = 152;
-        r.extent.y = 60;
-        WinEraseRectangle(&r, 0);
+    scl = (ScrollBarType *)FrmGetObjectPtr(frm, FrmGetObjectIndex(frm, MainScrollBar));
+    SclSetScrollBar(scl, st->listTop, 0, maxScroll, LIST_VISIBLE_ROWS);
+}
 
+static void DrawMainListRows(AppState *st)
+{
+    RectangleType r;
+    FontID oldFont;
+    Int16 row;
+
+    r.topLeft.x = LIST_X;
+    r.topLeft.y = LIST_Y;
+    r.extent.x = LIST_W;
+    r.extent.y = LIST_H;
+    WinEraseRectangle(&r, 0);
+
+    if (st->docCount == 0) {
         oldFont = FntSetFont(boldFont);
         WinDrawChars("No Markdown Docs Found", 22, 16, 52);
         FntSetFont(stdFont);
         WinDrawChars("Run make-pdb.sh and sync", 24, 18, 70);
         WinDrawChars("PilotMD-Docs.pdb to Palm.", 25, 16, 84);
         FntSetFont(oldFont);
+        return;
+    }
+
+    for (row = 0; row < LIST_VISIBLE_ROWS; row++) {
+        UInt16 docIdx = (UInt16)(st->listTop + row);
+        if (docIdx >= st->docCount) {
+            break;
+        }
+        DrawDocRow(st, docIdx, (Coord)(LIST_Y + row * LIST_ROW_H));
+    }
+}
+
+static void RefreshMainForm(AppState *st, FormType *frm)
+{
+    FrmDrawForm(frm);
+    DrawMainListHeader();
+    UpdateMainScrollBar(st, frm);
+    DrawMainListRows(st);
+}
+
+static void ScrollMainListTo(AppState *st, FormType *frm, Int16 newTop)
+{
+    Int16 maxScroll = 0;
+
+    if (st->docCount > LIST_VISIBLE_ROWS) {
+        maxScroll = (Int16)(st->docCount - LIST_VISIBLE_ROWS);
+    }
+    if (newTop < 0) {
+        newTop = 0;
+    }
+    if (newTop > maxScroll) {
+        newTop = maxScroll;
+    }
+    if (newTop != st->listTop) {
+        st->listTop = newTop;
+        DrawMainListRows(st);
+        UpdateMainScrollBar(st, frm);
     }
 }
 
@@ -756,7 +801,6 @@ static Boolean MainFormHandleEvent(EventType *event)
 {
     AppState *st = GetState();
     FormType *frm = FrmGetActiveForm();
-    ListType *lst;
 
     if (!st) {
         return false;
@@ -767,21 +811,44 @@ static Boolean MainFormHandleEvent(EventType *event)
             RefreshMainForm(st, frm);
             return true;
 
-        case lstSelectEvent:
-            if (event->data.lstSelect.listID == MainDocList && st->docCount > 0) {
-                st->currentDoc = (UInt16)event->data.lstSelect.selection;
-                FrmGotoForm(ReaderForm);
-                return true;
+        case penDownEvent:
+            if (event->screenX >= LIST_X && event->screenX < LIST_X + LIST_W &&
+                event->screenY >= LIST_Y && event->screenY < LIST_Y + LIST_H) {
+                Int16 row = (Int16)((event->screenY - LIST_Y) / LIST_ROW_H);
+                UInt16 docIdx = (UInt16)(st->listTop + row);
+                if (docIdx < st->docCount) {
+                    RectangleType r;
+                    r.topLeft.x = LIST_X;
+                    r.topLeft.y = (Coord)(LIST_Y + row * LIST_ROW_H);
+                    r.extent.x = LIST_W;
+                    r.extent.y = LIST_ROW_H;
+                    WinInvertRectangle(&r, 0);
+                    st->currentDoc = docIdx;
+                    FrmGotoForm(ReaderForm);
+                    return true;
+                }
             }
             break;
 
+        case sclRepeatEvent:
+            if (event->data.sclRepeat.scrollBarID == MainScrollBar) {
+                st->listTop = event->data.sclRepeat.newValue;
+                DrawMainListRows(st);
+            }
+            return false;
+
+        case sclExitEvent:
+            if (event->data.sclExit.scrollBarID == MainScrollBar) {
+                ScrollMainListTo(st, frm, event->data.sclExit.newValue);
+            }
+            return false;
+
         case keyDownEvent:
-            lst = (ListType *)FrmGetObjectPtr(frm, FrmGetObjectIndex(frm, MainDocList));
             if (event->data.keyDown.chr == pageUpChr) {
-                LstScrollList(lst, winUp, 11);
+                ScrollMainListTo(st, frm, (Int16)(st->listTop - (LIST_VISIBLE_ROWS - 1)));
                 return true;
             } else if (event->data.keyDown.chr == pageDownChr) {
-                LstScrollList(lst, winDown, 11);
+                ScrollMainListTo(st, frm, (Int16)(st->listTop + (LIST_VISIBLE_ROWS - 1)));
                 return true;
             }
             break;
@@ -790,6 +857,7 @@ static Boolean MainFormHandleEvent(EventType *event)
             switch (event->data.menu.itemID) {
                 case MainMenuRefresh:
                     OpenDocsDatabase(st);
+                    st->listTop = 0;
                     RefreshMainForm(st, frm);
                     return true;
                 case MainMenuAbout:
