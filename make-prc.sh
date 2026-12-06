@@ -59,15 +59,20 @@ compile_palm_docker_native() {
     "$OBJCOPY" -O binary "$BUILD_DIR/code0001.elf" "$BUILD_DIR/code0001.bin" \
         -j.vec -j.text -j.rodata
 
-    # Standard Palm OS code 0 resource (0 bytes A5 globals, 0 jump table entries)
-    printf '\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x20' \
+    # Standard Palm OS code 0 resource (aboveA5=0x28, belowA5=0, jtSize=8, jtOffset=0x20)
+    printf '\x00\x00\x00\x28\x00\x00\x00\x00\x00\x00\x00\x08\x00\x00\x00\x20\x00\x00\x3f\x3c\x00\x01\xa9\xf0' \
         > "$BUILD_DIR/code0000.bin"
 
-    # Wrapper RCP to bundle code 0, code 1, and pref 0 into the final PRC
+    # Standard Palm OS data 0 resource (empty RLE-compressed globals: required by SysAppStartup)
+    printf '\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00' \
+        > "$BUILD_DIR/data0000.bin"
+
+    # Wrapper RCP to bundle code 0, code 1, data 0, and pref 0 into the final PRC
     cat > "$BUILD_DIR/pilotmd_ro.rcp" <<'EOF'
 #include "pilotmd.rcp"
 DATA "code" ID 0 "code0000.bin"
 DATA "code" ID 1 "code0001.bin"
+DATA "data" ID 0 "data0000.bin"
 HEX "pref" ID 0 0x00 0x1e 0x00 0x00 0x10 0x00 0x00 0x00 0x10 0x00
 EOF
 

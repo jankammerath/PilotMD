@@ -98,7 +98,7 @@ static Err CheckRomVersion(void)
 {
     UInt32 romVersion = 0;
     FtrGet(sysFtrCreator, sysFtrNumROMVersion, &romVersion);
-    if (romVersion < sysMakeROMVersion(2, 0, 0, sysROMStageRelease, 0)) {
+    if (romVersion < sysMakeROMVersion(2, 0, 0, sysROMStageDevelopment, 0)) {
         FrmAlert(RomIncompatibleAlert);
         return sysErrRomIncompatible;
     }
