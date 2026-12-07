@@ -41,9 +41,10 @@ BLK_CODE = 7
 BLK_HR = 8
 BLK_BLANK = 9
 BLK_IMAGE = 10
+BLK_IMAGE_COLOR = 11
 
-IMAGE_MAX_WIDTH = 160
-IMAGE_MAX_HEIGHT = 240
+IMAGE_MAX_WIDTH = 152
+IMAGE_MAX_HEIGHT = 180
 
 STYLE_NORMAL = "\x01"
 STYLE_BOLD = "\x02"
@@ -62,6 +63,7 @@ BLOCK_NAMES = {
     BLK_HR: "HR",
     BLK_BLANK: "BLANK",
     BLK_IMAGE: "IMAGE",
+    BLK_IMAGE_COLOR: "IMAGE_COLOR",
 }
 
 # Unicode replacements for characters outside CP1252
@@ -201,8 +203,73 @@ def floyd_steinberg_1bit(gray: List[List[float]], width: int, height: int) -> by
     return bytes(out)
 
 
-def _read_bmp_grayscale(bmp_path: Path) -> Tuple[int, int, List[List[float]]]:
-    """Read an uncompressed 24-bit or 32-bit BMP into a top-down 2D grayscale float array."""
+def _palm8_color_index(r: int, g: int, b: int) -> Tuple[int, Tuple[int, int, int]]:
+    """
+    Map an RGB triple to the nearest index in the Palm OS 3.5+ 8-bit system
+    216-color web-safe palette, returning (palm_index, (qr, qg, qb)).
+    """
+    # Quantize each channel to {0xFF, 0xCC, 0x99, 0x66, 0x33, 0x00} (index 0..5)
+    ri = max(0, min(5, 5 - int(round(r / 51.0))))
+    gi = max(0, min(5, 5 - int(round(g / 51.0))))
+    bi = max(0, min(5, 5 - int(round(b / 51.0))))
+
+    qr = (5 - ri) * 51
+    qg = (5 - gi) * 51
+    qb = (5 - bi) * 51
+
+    if ri == 5 and gi == 5 and bi == 5:
+        return 255, (0, 0, 0)
+
+    half = 108 if bi >= 3 else 0
+    b_sub = bi % 3
+    idx = half + ri * 18 + b_sub * 6 + gi
+    return idx, (qr, qg, qb)
+
+
+def floyd_steinberg_8bit_color(
+    rgb: List[List[List[float]]], width: int, height: int
+) -> bytes:
+    """Dither a 2D RGB image into Palm OS 8-bit system palette indices (even rowBytes)."""
+    row_bytes = ((width + 1) // 2) * 2
+    out = bytearray(row_bytes * height)
+
+    for y in range(height):
+        row = rgb[y]
+        next_row = rgb[y + 1] if y + 1 < height else None
+        for x in range(width):
+            r = max(0.0, min(255.0, row[x][0]))
+            g = max(0.0, min(255.0, row[x][1]))
+            b = max(0.0, min(255.0, row[x][2]))
+
+            idx, (qr, qg, qb) = _palm8_color_index(int(r), int(g), int(b))
+            out[y * row_bytes + x] = idx
+
+            er = r - qr
+            eg = g - qg
+            eb = b - qb
+
+            if x + 1 < width:
+                row[x + 1][0] += er * (7.0 / 16.0)
+                row[x + 1][1] += eg * (7.0 / 16.0)
+                row[x + 1][2] += eb * (7.0 / 16.0)
+            if next_row is not None:
+                if x > 0:
+                    next_row[x - 1][0] += er * (3.0 / 16.0)
+                    next_row[x - 1][1] += eg * (3.0 / 16.0)
+                    next_row[x - 1][2] += eb * (3.0 / 16.0)
+                next_row[x][0] += er * (5.0 / 16.0)
+                next_row[x][1] += eg * (5.0 / 16.0)
+                next_row[x][2] += eb * (5.0 / 16.0)
+                if x + 1 < width:
+                    next_row[x + 1][0] += er * (1.0 / 16.0)
+                    next_row[x + 1][1] += eg * (1.0 / 16.0)
+                    next_row[x + 1][2] += eb * (1.0 / 16.0)
+
+    return bytes(out)
+
+
+def _read_bmp_rgb(bmp_path: Path) -> Tuple[int, int, List[List[List[float]]]]:
+    """Read an uncompressed 24-bit or 32-bit BMP into a top-down 2D RGB float array."""
     data = bmp_path.read_bytes()
     if len(data) < 54 or data[:2] != b"BM":
         raise ValueError("Unsupported BMP header")
@@ -221,66 +288,80 @@ def _read_bmp_grayscale(bmp_path: Path) -> Tuple[int, int, List[List[float]]]:
     bytes_per_px = bpp // 8
     stride = ((width * bytes_per_px + 3) // 4) * 4
 
-    gray: List[List[float]] = []
+    rgb: List[List[List[float]]] = []
     for y in range(height):
         src_y = y if top_down else (height - 1 - y)
         row_start = pixel_offset + src_y * stride
-        row: List[float] = []
+        row: List[List[float]] = []
         for x in range(width):
             px = row_start + x * bytes_per_px
-            b = data[px]
-            g = data[px + 1]
-            r = data[px + 2]
+            b = float(data[px])
+            g = float(data[px + 1])
+            r = float(data[px + 2])
             if bytes_per_px == 4:
                 a = data[px + 3] / 255.0
-                # Composite over white background
-                r = int(r * a + 255.0 * (1.0 - a))
-                g = int(g * a + 255.0 * (1.0 - a))
-                b = int(b * a + 255.0 * (1.0 - a))
-            lum = 0.299 * r + 0.587 * g + 0.114 * b
-            row.append(lum)
-        gray.append(row)
+                r = r * a + 255.0 * (1.0 - a)
+                g = g * a + 255.0 * (1.0 - a)
+                b = b * a + 255.0 * (1.0 - a)
+            row.append([r, g, b])
+        rgb.append(row)
 
-    return width, height, gray
+    return width, height, rgb
 
 
-def _scale_grayscale(
-    gray: List[List[float]], src_w: int, src_h: int, dst_w: int, dst_h: int
-) -> List[List[float]]:
-    """Area-average / bilinear downsample a 2D grayscale image."""
+def _scale_rgb(
+    rgb: List[List[List[float]]], src_w: int, src_h: int, dst_w: int, dst_h: int
+) -> List[List[List[float]]]:
+    """Area-average downsample a 2D RGB image."""
     if src_w == dst_w and src_h == dst_h:
-        return gray
-    out: List[List[float]] = []
+        return rgb
+    out: List[List[List[float]]] = []
     for y in range(dst_h):
         y0 = (y * src_h) / dst_h
         y1 = ((y + 1) * src_h) / dst_h
         iy0 = int(y0)
         iy1 = max(iy0 + 1, min(src_h, int(y1 + 0.9999)))
-        row: List[float] = []
+        row: List[List[float]] = []
         for x in range(dst_w):
             x0 = (x * src_w) / dst_w
             x1 = ((x + 1) * src_w) / dst_w
             ix0 = int(x0)
             ix1 = max(ix0 + 1, min(src_w, int(x1 + 0.9999)))
-            total = 0.0
+            tr = tg = tb = 0.0
             count = 0
             for sy in range(iy0, iy1):
-                srow = gray[sy]
+                srow = rgb[sy]
                 for sx in range(ix0, ix1):
-                    total += srow[sx]
+                    tr += srow[sx][0]
+                    tg += srow[sx][1]
+                    tb += srow[sx][2]
                     count += 1
-            row.append(total / count if count else 255.0)
+            if count:
+                row.append([tr / count, tg / count, tb / count])
+            else:
+                row.append([255.0, 255.0, 255.0])
         out.append(row)
     return out
 
 
-def load_image_1bit(
+def _pack_dual_image(rgb: List[List[List[float]]], nw: int, nh: int) -> Tuple[bytes, bytes]:
+    """Return (mono_payload, dual_color_payload) for a scaled RGB image."""
+    gray = [
+        [0.299 * px[0] + 0.587 * px[1] + 0.114 * px[2] for px in row]
+        for row in rgb
+    ]
+    mono_bits = floyd_steinberg_1bit(gray, nw, nh)
+    color_bits = floyd_steinberg_8bit_color(rgb, nw, nh)
+    hdr = struct.pack(">HH", nw, nh)
+    return hdr + mono_bits, hdr + mono_bits + color_bits
+
+
+def load_image_palmos(
     img_path: Path, max_width: int = IMAGE_MAX_WIDTH, max_height: int = IMAGE_MAX_HEIGHT
-) -> Optional[bytes]:
+) -> Optional[Tuple[bytes, bytes]]:
     """
     Load an image, scale down to <= max_width (preserving aspect ratio),
-    dither to 1-bit Palm OS bitmap, and return packed payload:
-      uint16 width, uint16 height, uint8 bits[rowBytes * height]
+    and return (mono_1bit_payload, dual_1bit_and_8bit_color_payload).
     """
     if not img_path.exists() or not img_path.is_file():
         return None
@@ -292,7 +373,7 @@ def load_image_1bit(
         with Image.open(img_path) as im:
             im = im.convert("RGBA")
             bg = Image.new("RGBA", im.size, (255, 255, 255, 255))
-            im = Image.alpha_composite(bg, im).convert("L")
+            im = Image.alpha_composite(bg, im).convert("RGB")
             w, h = im.size
             scale = min(1.0, max_width / float(w), max_height / float(h))
             nw = max(1, int(round(w * scale)))
@@ -300,9 +381,11 @@ def load_image_1bit(
             if (nw, nh) != (w, h):
                 im = im.resize((nw, nh), Image.Resampling.LANCZOS)
             px = list(im.getdata())
-            gray = [[float(px[y * nw + x]) for x in range(nw)] for y in range(nh)]
-            bits = floyd_steinberg_1bit(gray, nw, nh)
-            return struct.pack(">HH", nw, nh) + bits
+            rgb = [
+                [[float(px[y * nw + x][0]), float(px[y * nw + x][1]), float(px[y * nw + x][2])] for x in range(nw)]
+                for y in range(nh)
+            ]
+            return _pack_dual_image(rgb, nw, nh)
     except ImportError:
         pass
     except Exception:
@@ -321,15 +404,14 @@ def load_image_1bit(
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            w, h, gray = _read_bmp_grayscale(tmp_bmp)
+            w, h, rgb = _read_bmp_rgb(tmp_bmp)
             if w <= 0 or h <= 0:
                 return None
             scale = min(1.0, max_width / float(w), max_height / float(h))
             nw = max(1, int(round(w * scale)))
             nh = max(1, int(round(h * scale)))
-            gray = _scale_grayscale(gray, w, h, nw, nh)
-            bits = floyd_steinberg_1bit(gray, nw, nh)
-            return struct.pack(">HH", nw, nh) + bits
+            rgb = _scale_rgb(rgb, w, h, nw, nh)
+            return _pack_dual_image(rgb, nw, nh)
         except Exception:
             return None
 
@@ -390,11 +472,11 @@ def parse_markdown(
             flush_para()
             alt = m_img.group(1).strip()
             src = m_img.group(2).strip()
-            payload = None
+            img_pair = None
             if base_dir is not None and not src.startswith(("http://", "https://")):
-                payload = load_image_1bit((base_dir / src).resolve())
-            if payload is not None:
-                blocks.append((BLK_IMAGE, 0, payload))
+                img_pair = load_image_palmos((base_dir / src).resolve())
+            if img_pair is not None:
+                blocks.append((BLK_IMAGE_COLOR, 0, img_pair))
                 if alt:
                     blocks.append((BLK_PARA, 0, f"{STYLE_ITALIC}{alt}{STYLE_NORMAL}"))
             else:
@@ -533,7 +615,20 @@ def encode_record(
         buf.append(0)  # 2-byte alignment for m68k
 
     for btype, indent, payload in blocks:
-        if btype == BLK_IMAGE:
+        if btype == BLK_IMAGE_COLOR:
+            mono_payload, color_payload = payload
+            # Use dual 1-bit+8-bit color if it fits comfortably; fall back to 1-bit if near 60KB cap
+            if len(buf) + 4 + len(color_payload) + 4096 <= MAX_RECORD_SIZE:
+                buf.extend(struct.pack(">BBH", BLK_IMAGE_COLOR, indent & 0xFF, len(color_payload)))
+                buf.extend(color_payload)
+            elif len(buf) + 4 + len(mono_payload) + 6 <= MAX_RECORD_SIZE:
+                buf.extend(struct.pack(">BBH", BLK_IMAGE, indent & 0xFF, len(mono_payload)))
+                buf.extend(mono_payload)
+            else:
+                continue
+            if len(buf) % 2 != 0:
+                buf.append(0)  # 2-byte alignment
+        elif btype == BLK_IMAGE:
             assert isinstance(payload, bytes)
             if len(buf) + 4 + len(payload) + 6 > MAX_RECORD_SIZE:
                 break

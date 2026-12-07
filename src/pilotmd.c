@@ -35,9 +35,12 @@
 #define BLK_HR              8
 #define BLK_BLANK           9
 #define BLK_IMAGE           10
+#define BLK_IMAGE_COLOR     11
 
 #define IMG_STRIP_H         8
 #define IMG_MAX_ROW_BYTES   20
+#define IMG_COLOR_STRIP_H   4
+#define IMG_MAX_COLOR_RB    160
 
 #define STYLE_NORMAL        0x01
 #define STYLE_BOLD          0x02
@@ -127,6 +130,21 @@ static Boolean HasExchangeMgr(void)
     UInt32 romVersion = 0;
     FtrGet(sysFtrCreator, sysFtrNumROMVersion, &romVersion);
     return (Boolean)(romVersion >= sysMakeROMVersion(3, 0, 0, sysROMStageDevelopment, 0));
+}
+
+/* 8-bit Color / Grayscale BitmapTypeV2 support requires Palm OS 3.5+ with depth >= 2 */
+static Boolean HasHighDepthScreen(void)
+{
+    UInt32 romVersion = 0;
+    UInt32 depth = 1;
+    Boolean enableColor = false;
+
+    FtrGet(sysFtrCreator, sysFtrNumROMVersion, &romVersion);
+    if (romVersion < sysMakeROMVersion(3, 5, 0, sysROMStageDevelopment, 0)) {
+        return false;
+    }
+    WinScreenMode(winScreenModeGet, NULL, NULL, &depth, &enableColor);
+    return (Boolean)(depth >= 2);
 }
 
 /* Register .pmd extension with Exchange Manager on OS 3.0+ */
@@ -661,23 +679,45 @@ static Boolean LoadDocument(AppState *st, UInt16 docIndex)
         } else if (btype == BLK_BLANK) {
             AppendLine(st, offset, 0, BLK_BLANK, 0, STYLE_NORMAL, 5);
             offset = (UInt16)(offset + textLen + 1);
-        } else if (btype == BLK_IMAGE) {
+        } else if (btype == BLK_IMAGE || btype == BLK_IMAGE_COLOR) {
             if (textLen >= 4) {
                 UInt16 imgW = ReadU16(st->curRecPtr + offset);
                 UInt16 imgH = ReadU16(st->curRecPtr + offset + 2);
-                UInt16 rowBytes = (UInt16)(((imgW + 15) >> 4) << 1);
+                UInt16 rowBytes1 = (UInt16)(((imgW + 15) >> 4) << 1);
+                UInt16 rowBytes8 = (UInt16)(((imgW + 1) >> 1) << 1);
+                UInt16 monoSize = (UInt16)(imgH * rowBytes1);
                 UInt16 stripY = 0;
+                Boolean useColor = false;
 
-                if (imgW > 0 && imgW <= 160 && imgH > 0 && rowBytes <= IMG_MAX_ROW_BYTES) {
+                if (btype == BLK_IMAGE_COLOR && HasHighDepthScreen() &&
+                    imgW > 0 && imgW <= 160 && imgH > 0 &&
+                    rowBytes8 <= IMG_MAX_COLOR_RB &&
+                    (UInt32)textLen >= (UInt32)4 + (UInt32)monoSize + (UInt32)imgH * (UInt32)rowBytes8) {
+                    useColor = true;
+                }
+
+                if (useColor) {
+                    while (stripY < imgH && st->lineCount < MAX_LINES) {
+                        UInt16 stripH = (UInt16)(imgH - stripY);
+                        UInt16 stripOff;
+                        if (stripH > IMG_COLOR_STRIP_H) {
+                            stripH = IMG_COLOR_STRIP_H;
+                        }
+                        stripOff = (UInt16)(offset + 4 + monoSize + (UInt16)(stripY * rowBytes8));
+                        AppendLine(st, stripOff, imgW, BLK_IMAGE_COLOR,
+                                   (UInt8)rowBytes8, 0, (UInt8)stripH);
+                        stripY = (UInt16)(stripY + stripH);
+                    }
+                } else if (imgW > 0 && imgW <= 160 && imgH > 0 && rowBytes1 <= IMG_MAX_ROW_BYTES) {
                     while (stripY < imgH && st->lineCount < MAX_LINES) {
                         UInt16 stripH = (UInt16)(imgH - stripY);
                         UInt16 stripOff;
                         if (stripH > IMG_STRIP_H) {
                             stripH = IMG_STRIP_H;
                         }
-                        stripOff = (UInt16)(offset + 4 + (UInt16)(stripY * rowBytes));
+                        stripOff = (UInt16)(offset + 4 + (UInt16)(stripY * rowBytes1));
                         AppendLine(st, stripOff, imgW, BLK_IMAGE,
-                                   (UInt8)rowBytes, 0, (UInt8)stripH);
+                                   (UInt8)rowBytes1, 0, (UInt8)stripH);
                         stripY = (UInt16)(stripY + stripH);
                     }
                 }
@@ -843,27 +883,34 @@ static void DrawReaderView(AppState *st)
 
         if (le->blockType == BLK_HR) {
             WinDrawLine(VIEW_X, (Coord)(y + 3), (Coord)(VIEW_X + VIEW_W - 1), (Coord)(y + 3));
-        } else if (le->blockType == BLK_IMAGE) {
+        } else if (le->blockType == BLK_IMAGE || le->blockType == BLK_IMAGE_COLOR) {
             UInt16 imgW = le->length;
             UInt8  rowBytes = le->indent;
             UInt8  stripH = le->height;
             UInt16 stripBytes = (UInt16)((UInt16)stripH * (UInt16)rowBytes);
+            Boolean isColor = (Boolean)(le->blockType == BLK_IMAGE_COLOR);
 
-            if (rowBytes <= IMG_MAX_ROW_BYTES && stripH <= IMG_STRIP_H &&
-                stripBytes <= (IMG_STRIP_H * IMG_MAX_ROW_BYTES)) {
-                UInt8 bmpBuf[16 + IMG_STRIP_H * IMG_MAX_ROW_BYTES];
+            if ((!isColor && rowBytes <= IMG_MAX_ROW_BYTES && stripH <= IMG_STRIP_H &&
+                 stripBytes <= (IMG_STRIP_H * IMG_MAX_ROW_BYTES)) ||
+                (isColor && rowBytes <= IMG_MAX_COLOR_RB && stripH <= IMG_COLOR_STRIP_H &&
+                 stripBytes <= (IMG_COLOR_STRIP_H * IMG_MAX_COLOR_RB))) {
+                UInt8 bmpBuf[16 + IMG_COLOR_STRIP_H * IMG_MAX_COLOR_RB];
                 RectangleType oldClip;
                 RectangleType imgClip;
                 Coord drawX;
 
                 MemSet(bmpBuf, 16, 0);
-                /* Palm OS v0 BitmapType header (big-endian) */
+                /* Palm OS BitmapType header (v0 for 1bpp, v2 for 8bpp color) */
                 bmpBuf[0] = (UInt8)(imgW >> 8);
                 bmpBuf[1] = (UInt8)(imgW & 0xFF);
                 bmpBuf[2] = 0;
                 bmpBuf[3] = stripH;
                 bmpBuf[4] = 0;
                 bmpBuf[5] = rowBytes;
+                if (isColor) {
+                    bmpBuf[8] = 8;  /* pixelSize = 8 bpp */
+                    bmpBuf[9] = 2;  /* BitmapTypeV2 */
+                }
                 MemMove(bmpBuf + 16, st->curRecPtr + le->offset, (Int32)stripBytes);
 
                 drawX = (imgW < 152) ? (Coord)((152 - (Int16)imgW) / 2) : 0;
