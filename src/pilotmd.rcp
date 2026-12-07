@@ -2,8 +2,18 @@
 
 VERSION ID 1 "1.0"
 APPLICATIONICONNAME ID 1000 "PilotMD"
-ICON "icon.bmp"
-SMALLICON "icon_small.bmp"
+
+ICONFAMILYEX
+BEGIN
+    BITMAP "icon_1bpp.bmp" BPP 1
+    BITMAP "icon_8bpp.bmp" BPP 8 TRANSPARENT 255 0 255
+END
+
+SMALLICONFAMILYEX
+BEGIN
+    BITMAP "icon_small_1bpp.bmp" BPP 1
+    BITMAP "icon_small_8bpp.bmp" BPP 8 TRANSPARENT 255 0 255
+END
 
 FORM ID MainForm AT (0 0 160 160)
 NOFRAME
