@@ -34,6 +34,10 @@
 #define BLK_CODE            7
 #define BLK_HR              8
 #define BLK_BLANK           9
+#define BLK_IMAGE           10
+
+#define IMG_STRIP_H         8
+#define IMG_MAX_ROW_BYTES   20
 
 #define STYLE_NORMAL        0x01
 #define STYLE_BOLD          0x02
@@ -593,13 +597,37 @@ static Boolean LoadDocument(AppState *st, UInt16 docIndex)
 
         if (btype == BLK_HR) {
             AppendLine(st, offset, 0, BLK_HR, 0, STYLE_NORMAL, 7);
+            offset = (UInt16)(offset + textLen + 1);
         } else if (btype == BLK_BLANK) {
             AppendLine(st, offset, 0, BLK_BLANK, 0, STYLE_NORMAL, 5);
+            offset = (UInt16)(offset + textLen + 1);
+        } else if (btype == BLK_IMAGE) {
+            if (textLen >= 4) {
+                UInt16 imgW = ReadU16(st->curRecPtr + offset);
+                UInt16 imgH = ReadU16(st->curRecPtr + offset + 2);
+                UInt16 rowBytes = (UInt16)(((imgW + 15) >> 4) << 1);
+                UInt16 stripY = 0;
+
+                if (imgW > 0 && imgW <= 160 && imgH > 0 && rowBytes <= IMG_MAX_ROW_BYTES) {
+                    while (stripY < imgH && st->lineCount < MAX_LINES) {
+                        UInt16 stripH = (UInt16)(imgH - stripY);
+                        UInt16 stripOff;
+                        if (stripH > IMG_STRIP_H) {
+                            stripH = IMG_STRIP_H;
+                        }
+                        stripOff = (UInt16)(offset + 4 + (UInt16)(stripY * rowBytes));
+                        AppendLine(st, stripOff, imgW, BLK_IMAGE,
+                                   (UInt8)rowBytes, 0, (UInt8)stripH);
+                        stripY = (UInt16)(stripY + stripH);
+                    }
+                }
+            }
+            offset = (UInt16)(offset + textLen);
         } else {
             LayoutTextBlock(st, offset, textLen, btype, indent);
+            offset = (UInt16)(offset + textLen + 1);
         }
 
-        offset = (UInt16)(offset + textLen + 1);
         if (offset & 1) {
             offset++;
         }
@@ -755,6 +783,39 @@ static void DrawReaderView(AppState *st)
 
         if (le->blockType == BLK_HR) {
             WinDrawLine(VIEW_X, (Coord)(y + 3), (Coord)(VIEW_X + VIEW_W - 1), (Coord)(y + 3));
+        } else if (le->blockType == BLK_IMAGE) {
+            UInt16 imgW = le->length;
+            UInt8  rowBytes = le->indent;
+            UInt8  stripH = le->height;
+            UInt16 stripBytes = (UInt16)((UInt16)stripH * (UInt16)rowBytes);
+
+            if (rowBytes <= IMG_MAX_ROW_BYTES && stripH <= IMG_STRIP_H &&
+                stripBytes <= (IMG_STRIP_H * IMG_MAX_ROW_BYTES)) {
+                UInt8 bmpBuf[16 + IMG_STRIP_H * IMG_MAX_ROW_BYTES];
+                RectangleType oldClip;
+                RectangleType imgClip;
+                Coord drawX;
+
+                MemSet(bmpBuf, 16, 0);
+                /* Palm OS v0 BitmapType header (big-endian) */
+                bmpBuf[0] = (UInt8)(imgW >> 8);
+                bmpBuf[1] = (UInt8)(imgW & 0xFF);
+                bmpBuf[2] = 0;
+                bmpBuf[3] = stripH;
+                bmpBuf[4] = 0;
+                bmpBuf[5] = rowBytes;
+                MemMove(bmpBuf + 16, st->curRecPtr + le->offset, (Int32)stripBytes);
+
+                drawX = (imgW < 152) ? (Coord)((152 - (Int16)imgW) / 2) : 0;
+                WinGetClip(&oldClip);
+                imgClip.topLeft.x = 0;
+                imgClip.topLeft.y = VIEW_Y;
+                imgClip.extent.x = (ComputeMaxTopLine(st) > 0) ? 152 : 160;
+                imgClip.extent.y = VIEW_H;
+                WinSetClip(&imgClip);
+                WinDrawBitmap((BitmapPtr)bmpBuf, drawX, y);
+                WinSetClip(&oldClip);
+            }
         } else if (le->blockType != BLK_BLANK) {
             const UInt8 *p = st->curRecPtr + le->offset;
             UInt16 rem = le->length;

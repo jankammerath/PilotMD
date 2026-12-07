@@ -10,11 +10,14 @@ import argparse
 import datetime
 import os
 import re
+import shutil
 import struct
+import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
-from typing import List, Tuple
+from typing import List, Optional, Tuple, Union
 
 # Palm OS PDB constants
 PDB_CREATOR = b"PlMD"
@@ -37,6 +40,10 @@ BLK_QUOTE = 6
 BLK_CODE = 7
 BLK_HR = 8
 BLK_BLANK = 9
+BLK_IMAGE = 10
+
+IMAGE_MAX_WIDTH = 160
+IMAGE_MAX_HEIGHT = 240
 
 STYLE_NORMAL = "\x01"
 STYLE_BOLD = "\x02"
@@ -54,6 +61,7 @@ BLOCK_NAMES = {
     BLK_CODE: "CODE",
     BLK_HR: "HR",
     BLK_BLANK: "BLANK",
+    BLK_IMAGE: "IMAGE",
 }
 
 # Unicode replacements for characters outside CP1252
@@ -164,13 +172,177 @@ def parse_inline(text: str) -> str:
     return "".join(out)
 
 
-def parse_markdown(content: str, fallback_title: str) -> Tuple[str, List[Tuple[int, int, str]]]:
+def floyd_steinberg_1bit(gray: List[List[float]], width: int, height: int) -> bytes:
+    """Dither a 2D grayscale image (0=black, 255=white) into Palm OS 1-bit MSB-first bitmap rows."""
+    row_bytes = ((width + 15) // 16) * 2
+    out = bytearray(row_bytes * height)
+
+    for y in range(height):
+        row = gray[y]
+        next_row = gray[y + 1] if y + 1 < height else None
+        for x in range(width):
+            old_val = row[x]
+            new_val = 255.0 if old_val >= 128.0 else 0.0
+            err = old_val - new_val
+
+            # Palm OS 1-bit: bit=1 is black (ink), bit=0 is white (background)
+            if new_val == 0.0:
+                out[y * row_bytes + (x >> 3)] |= 0x80 >> (x & 7)
+
+            if x + 1 < width:
+                row[x + 1] += err * (7.0 / 16.0)
+            if next_row is not None:
+                if x > 0:
+                    next_row[x - 1] += err * (3.0 / 16.0)
+                next_row[x] += err * (5.0 / 16.0)
+                if x + 1 < width:
+                    next_row[x + 1] += err * (1.0 / 16.0)
+
+    return bytes(out)
+
+
+def _read_bmp_grayscale(bmp_path: Path) -> Tuple[int, int, List[List[float]]]:
+    """Read an uncompressed 24-bit or 32-bit BMP into a top-down 2D grayscale float array."""
+    data = bmp_path.read_bytes()
+    if len(data) < 54 or data[:2] != b"BM":
+        raise ValueError("Unsupported BMP header")
+
+    pixel_offset = struct.unpack_from("<I", data, 10)[0]
+    width = struct.unpack_from("<i", data, 18)[0]
+    height_raw = struct.unpack_from("<i", data, 22)[0]
+    bpp = struct.unpack_from("<H", data, 28)[0]
+    compression = struct.unpack_from("<I", data, 30)[0]
+
+    if compression not in (0, 3) or bpp not in (24, 32):
+        raise ValueError(f"Unsupported BMP format (bpp={bpp}, comp={compression})")
+
+    top_down = height_raw < 0
+    height = abs(height_raw)
+    bytes_per_px = bpp // 8
+    stride = ((width * bytes_per_px + 3) // 4) * 4
+
+    gray: List[List[float]] = []
+    for y in range(height):
+        src_y = y if top_down else (height - 1 - y)
+        row_start = pixel_offset + src_y * stride
+        row: List[float] = []
+        for x in range(width):
+            px = row_start + x * bytes_per_px
+            b = data[px]
+            g = data[px + 1]
+            r = data[px + 2]
+            if bytes_per_px == 4:
+                a = data[px + 3] / 255.0
+                # Composite over white background
+                r = int(r * a + 255.0 * (1.0 - a))
+                g = int(g * a + 255.0 * (1.0 - a))
+                b = int(b * a + 255.0 * (1.0 - a))
+            lum = 0.299 * r + 0.587 * g + 0.114 * b
+            row.append(lum)
+        gray.append(row)
+
+    return width, height, gray
+
+
+def _scale_grayscale(
+    gray: List[List[float]], src_w: int, src_h: int, dst_w: int, dst_h: int
+) -> List[List[float]]:
+    """Area-average / bilinear downsample a 2D grayscale image."""
+    if src_w == dst_w and src_h == dst_h:
+        return gray
+    out: List[List[float]] = []
+    for y in range(dst_h):
+        y0 = (y * src_h) / dst_h
+        y1 = ((y + 1) * src_h) / dst_h
+        iy0 = int(y0)
+        iy1 = max(iy0 + 1, min(src_h, int(y1 + 0.9999)))
+        row: List[float] = []
+        for x in range(dst_w):
+            x0 = (x * src_w) / dst_w
+            x1 = ((x + 1) * src_w) / dst_w
+            ix0 = int(x0)
+            ix1 = max(ix0 + 1, min(src_w, int(x1 + 0.9999)))
+            total = 0.0
+            count = 0
+            for sy in range(iy0, iy1):
+                srow = gray[sy]
+                for sx in range(ix0, ix1):
+                    total += srow[sx]
+                    count += 1
+            row.append(total / count if count else 255.0)
+        out.append(row)
+    return out
+
+
+def load_image_1bit(
+    img_path: Path, max_width: int = IMAGE_MAX_WIDTH, max_height: int = IMAGE_MAX_HEIGHT
+) -> Optional[bytes]:
+    """
+    Load an image, scale down to <= max_width (preserving aspect ratio),
+    dither to 1-bit Palm OS bitmap, and return packed payload:
+      uint16 width, uint16 height, uint8 bits[rowBytes * height]
+    """
+    if not img_path.exists() or not img_path.is_file():
+        return None
+
+    # Prefer Pillow if installed
+    try:
+        from PIL import Image  # type: ignore
+
+        with Image.open(img_path) as im:
+            im = im.convert("RGBA")
+            bg = Image.new("RGBA", im.size, (255, 255, 255, 255))
+            im = Image.alpha_composite(bg, im).convert("L")
+            w, h = im.size
+            scale = min(1.0, max_width / float(w), max_height / float(h))
+            nw = max(1, int(round(w * scale)))
+            nh = max(1, int(round(h * scale)))
+            if (nw, nh) != (w, h):
+                im = im.resize((nw, nh), Image.Resampling.LANCZOS)
+            px = list(im.getdata())
+            gray = [[float(px[y * nw + x]) for x in range(nw)] for y in range(nh)]
+            bits = floyd_steinberg_1bit(gray, nw, nh)
+            return struct.pack(">HH", nw, nh) + bits
+    except ImportError:
+        pass
+    except Exception:
+        return None
+
+    # Fallback: macOS built-in sips -> uncompressed BMP -> pure-Python scale & dither
+    if not shutil.which("sips"):
+        return None
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp_bmp = Path(td) / "conv.bmp"
+        try:
+            subprocess.run(
+                ["sips", "-s", "format", "bmp", str(img_path), "--out", str(tmp_bmp)],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            w, h, gray = _read_bmp_grayscale(tmp_bmp)
+            if w <= 0 or h <= 0:
+                return None
+            scale = min(1.0, max_width / float(w), max_height / float(h))
+            nw = max(1, int(round(w * scale)))
+            nh = max(1, int(round(h * scale)))
+            gray = _scale_grayscale(gray, w, h, nw, nh)
+            bits = floyd_steinberg_1bit(gray, nw, nh)
+            return struct.pack(">HH", nw, nh) + bits
+        except Exception:
+            return None
+
+
+def parse_markdown(
+    content: str, fallback_title: str, base_dir: Optional[Path] = None
+) -> Tuple[str, List[Tuple[int, int, Union[str, bytes]]]]:
     """
     Parse Markdown source into (title, blocks).
-    Each block is (block_type, indent_px, styled_text).
+    Each block is (block_type, indent_px, styled_text_or_binary_payload).
     """
     lines = content.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    blocks: List[Tuple[int, int, str]] = []
+    blocks: List[Tuple[int, int, Union[str, bytes]]] = []
     doc_title = fallback_title
     found_h1 = False
 
@@ -209,6 +381,25 @@ def parse_markdown(content: str, fallback_title: str) -> Tuple[str, List[Tuple[i
             flush_para()
             if blocks and blocks[-1][0] != BLK_BLANK:
                 blocks.append((BLK_BLANK, 0, ""))
+            i += 1
+            continue
+
+        # Standalone image: ![alt](path) or ![alt](path "title")
+        m_img = re.match(r'^!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)$', stripped)
+        if m_img:
+            flush_para()
+            alt = m_img.group(1).strip()
+            src = m_img.group(2).strip()
+            payload = None
+            if base_dir is not None and not src.startswith(("http://", "https://")):
+                payload = load_image_1bit((base_dir / src).resolve())
+            if payload is not None:
+                blocks.append((BLK_IMAGE, 0, payload))
+                if alt:
+                    blocks.append((BLK_PARA, 0, f"{STYLE_ITALIC}{alt}{STYLE_NORMAL}"))
+            else:
+                label = f"[Image: {alt}]" if alt else "[Image]"
+                blocks.append((BLK_PARA, 0, label))
             i += 1
             continue
 
@@ -315,7 +506,9 @@ def file_created_date(path: Path) -> str:
     return f"{dt.month}/{dt.day}/{dt.year % 100:02d}"
 
 
-def encode_record(title: str, blocks: List[Tuple[int, int, str]], date_str: str = "") -> bytes:
+def encode_record(
+    title: str, blocks: List[Tuple[int, int, Union[str, bytes]]], date_str: str = ""
+) -> bytes:
     """Serialize a parsed Markdown document into a PilotMD v2 binary PDB record."""
     title_bytes = encode_palm(title[:63])  # Cap title to 63 bytes
     date_bytes = encode_palm(date_str[:15])  # Cap date string to 15 bytes
@@ -339,16 +532,25 @@ def encode_record(title: str, blocks: List[Tuple[int, int, str]], date_str: str 
     if len(buf) % 2 != 0:
         buf.append(0)  # 2-byte alignment for m68k
 
-    for btype, indent, text in blocks:
-        text_bytes = encode_palm(text)
-        # Ensure we don't overflow Palm OS record size limit
-        if len(buf) + 4 + len(text_bytes) + 6 > MAX_RECORD_SIZE:
-            break
-        buf.extend(struct.pack(">BBH", btype, indent & 0xFF, len(text_bytes)))
-        buf.extend(text_bytes)
-        buf.append(0)  # NUL terminator
-        if len(buf) % 2 != 0:
-            buf.append(0)  # 2-byte alignment
+    for btype, indent, payload in blocks:
+        if btype == BLK_IMAGE:
+            assert isinstance(payload, bytes)
+            if len(buf) + 4 + len(payload) + 6 > MAX_RECORD_SIZE:
+                break
+            buf.extend(struct.pack(">BBH", btype, indent & 0xFF, len(payload)))
+            buf.extend(payload)
+            if len(buf) % 2 != 0:
+                buf.append(0)  # 2-byte alignment
+        else:
+            assert isinstance(payload, str)
+            text_bytes = encode_palm(payload)
+            if len(buf) + 4 + len(text_bytes) + 6 > MAX_RECORD_SIZE:
+                break
+            buf.extend(struct.pack(">BBH", btype, indent & 0xFF, len(text_bytes)))
+            buf.extend(text_bytes)
+            buf.append(0)  # NUL terminator
+            if len(buf) % 2 != 0:
+                buf.append(0)  # 2-byte alignment
 
     # Append BLK_END sentinel
     buf.extend(struct.pack(">BBH", BLK_END, 0, 0))
@@ -508,7 +710,7 @@ def main() -> int:
         fallback_title = rel.with_suffix("").as_posix()
         content = path.read_text(encoding="utf-8", errors="replace")
         date_str = file_created_date(path)
-        title, blocks = parse_markdown(content, fallback_title)
+        title, blocks = parse_markdown(content, fallback_title, base_dir=path.parent)
         rec = encode_record(title, blocks, date_str)
         records.append(rec)
         print(f"  + {rel.as_posix()} -> {title!r} [{date_str}] ({len(blocks)} blocks, {len(rec)} bytes)")

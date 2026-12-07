@@ -17,9 +17,10 @@ A Palm Pilot (min. Palm OS 2.0) app compiled to `PilotMD.prc` that renders Markd
 - `src/pilotmd.c` — Palm OS 2.0+ C application (document list, Markdown block/inline renderer, scrollbar, hardware PageUp/PageDown & tap paging)
 - `src/pilotmd.rcp`, `src/pilotmd_rsc.h`, `src/pilotmd.def` — PilRC UI resources and PRC definition (Creator ID: `PlMD`)
 - `cli/pilotmd.py` — Zero-dependency Python 3 companion CLI that parses Markdown into a binary Palm OS PDB (`PilotMD-Docs`, Type: `DATA`, Creator: `PlMD`)
-- `make-pdb.sh` — Compiles `markdown/*.md` into `PilotMD-Docs.pdb`
+- `make-pdb.sh` — Compiles `markdown/*.md` (including local images scaled to <=160px 1-bit dithered bitmaps) into `PilotMD-Docs.pdb`
 - `make-prc.sh` — Compiles the Palm OS app into `PilotMD.prc` (uses local `prc-tools` or falls back to Docker)
-- `markdown/` — Put your `.md` files here (subdirectories supported)
+- `import-wikipedia.sh` / `cli/import_wikipedia.py` — Imports a Wikipedia URL to Markdown (including article images)
+- `markdown/` — Put your `.md` files (and referenced images) here (subdirectories supported)
 
 ## Usage
 
@@ -53,6 +54,15 @@ Start Docker Desktop and run:
 
 > Note: `jichu4n/palm-os/prc-tools` on Homebrew targets Intel macOS (`i686-apple-darwin`) and does not build natively on Apple Silicon — use Docker on M-series Macs.
 
-### 3. Sync to Palm Pilot / Emulator
+### 3. Import a Wikipedia Article
+
+```bash
+./import-wikipedia.sh https://en.wikipedia.org/wiki/PalmPilot
+./make-pdb.sh
+```
+
+Downloads the article and its images into `markdown/` and `markdown/images/<slug>/`. Images referenced in Markdown (`![caption](path)`) are automatically scaled down to max `160px` width (preserving aspect ratio) and Floyd-Steinberg dithered to 1-bit monochrome bitmaps in `PilotMD-Docs.pdb`.
+
+### 4. Sync to Palm Pilot / Emulator
 
 Install both `PilotMD.prc` and `PilotMD-Docs.pdb` via HotSync, `pilot-xfer`, or a Palm OS emulator (e.g. CloudPilot, POSE, Mu).
