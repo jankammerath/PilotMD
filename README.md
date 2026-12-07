@@ -1,5 +1,8 @@
 # PilotMD
 
+[![Download Latest Release](https://img.shields.io/github/v/release/jankammerath/PilotMD?label=Download%20PRC%20%26%20PDB&style=for-the-badge&color=2ea44f)](https://github.com/jankammerath/PilotMD/releases/latest)
+![Palm OS 2.0+](https://img.shields.io/badge/Palm%20OS-2.0%2B-333333?style=for-the-badge)
+
 A Palm Pilot (min. Palm OS 2.0) app compiled to `PilotMD.prc` that renders Markdown documents, paired with a desktop Python CLI that compiles Markdown files from `markdown/` into `PilotMD-Docs.pdb`.
 
 ## Screenshots
