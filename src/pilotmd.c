@@ -46,11 +46,11 @@
 
 /* MainForm Mail-style borderless list geometry */
 #define LIST_X              0
-#define LIST_Y              29
+#define LIST_Y              16
 #define LIST_W_FULL         160
 #define LIST_W_SCROLL       151
 #define LIST_ROW_H          11
-#define LIST_VISIBLE_ROWS   11
+#define LIST_VISIBLE_ROWS   13
 #define LIST_H              (LIST_ROW_H * LIST_VISIBLE_ROWS)
 
 /* Reader viewport geometry (160x160 standard Palm screen, padded) */
@@ -334,10 +334,70 @@ static void OpenDocsDatabase(AppState *st)
     }
     st->docCount = 0;
 
-    st->db = DmOpenDatabaseByTypeCreator(PILOTMD_DB_TYPE, PILOTMD_CREATOR, dmModeReadOnly);
+    st->db = DmOpenDatabaseByTypeCreator(PILOTMD_DB_TYPE, PILOTMD_CREATOR, dmModeReadWrite);
+    if (!st->db) {
+        st->db = DmOpenDatabaseByTypeCreator(PILOTMD_DB_TYPE, PILOTMD_CREATOR, dmModeReadOnly);
+    }
     if (st->db) {
         st->docCount = DmNumRecords(st->db);
     }
+}
+
+static void UnloadDocument(AppState *st);
+
+/* Delete a document after user confirmation */
+static Boolean DeleteDocument(AppState *st, UInt16 docIndex)
+{
+    MemHandle h;
+    const UInt8 *rec;
+    Char titleBuf[48];
+    UInt16 titleLen;
+    UInt16 copyLen;
+
+    if (!st || !st->db || docIndex >= st->docCount) {
+        return false;
+    }
+
+    StrCopy(titleBuf, "this document");
+    h = DmQueryRecord(st->db, docIndex);
+    if (h) {
+        rec = (const UInt8 *)MemHandleLock(h);
+        if (rec) {
+            if (rec[0] == REC_MAGIC_0 && rec[1] == REC_MAGIC_1) {
+                titleLen = ReadU16(rec + 4);
+                copyLen = titleLen;
+                if (copyLen >= sizeof(titleBuf)) {
+                    copyLen = (UInt16)(sizeof(titleBuf) - 1);
+                }
+                MemMove(titleBuf, rec + 8, (Int32)copyLen);
+                titleBuf[copyLen] = '\0';
+            }
+            MemHandleUnlock(h);
+        }
+    }
+
+    if (FrmCustomAlert(DeleteConfirmAlert, titleBuf, "", "") != 0) {
+        return false;
+    }
+
+    UnloadDocument(st);
+    if (DmRemoveRecord(st->db, docIndex) != errNone) {
+        return false;
+    }
+
+    st->docCount = DmNumRecords(st->db);
+    if (st->docCount == 0) {
+        st->currentDoc = 0;
+        st->listTop = 0;
+    } else {
+        if (st->currentDoc >= st->docCount) {
+            st->currentDoc = (UInt16)(st->docCount - 1);
+        }
+        if (st->listTop > (Int16)st->currentDoc) {
+            st->listTop = (Int16)st->currentDoc;
+        }
+    }
+    return true;
 }
 
 /* Unlock active record and free wrapped line table */
@@ -979,19 +1039,6 @@ static void DrawDocRow(AppState *st, UInt16 docIdx, Coord y)
     MemHandleUnlock(h);
 }
 
-static void DrawMainListHeader(AppState *st)
-{
-    FontID oldFont;
-    Int16 dateHdrW;
-    Int16 listW = ListWidth(st);
-
-    oldFont = FntSetFont(boldFont);
-    WinDrawChars("Title", 5, 2, 16);
-    dateHdrW = FntCharsWidth("Date", 4);
-    WinDrawChars("Date", 4, (Coord)(LIST_X + listW - 2 - dateHdrW), 16);
-    FntSetFont(oldFont);
-}
-
 static void UpdateMainScrollBar(AppState *st, FormType *frm)
 {
     ScrollBarType *scl;
@@ -1059,7 +1106,6 @@ static void DrawMainListRows(AppState *st)
 static void RefreshMainForm(AppState *st, FormType *frm)
 {
     FrmDrawForm(frm);
-    DrawMainListHeader(st);
     UpdateMainScrollBar(st, frm);
     DrawMainListRows(st);
 }
@@ -1175,6 +1221,11 @@ static Boolean MainFormHandleEvent(EventType *event)
             switch (event->data.menu.itemID) {
                 case MainMenuBeam:
                     BeamDocument(st, st->currentDoc);
+                    return true;
+                case MainMenuDelete:
+                    if (DeleteDocument(st, st->currentDoc)) {
+                        RefreshMainForm(st, frm);
+                    }
                     return true;
                 case MainMenuRefresh:
                     OpenDocsDatabase(st);
@@ -1297,6 +1348,11 @@ static Boolean ReaderFormHandleEvent(EventType *event)
                     return true;
                 case ReaderMenuBeam:
                     BeamDocument(st, st->currentDoc);
+                    return true;
+                case ReaderMenuDelete:
+                    if (DeleteDocument(st, st->currentDoc)) {
+                        FrmGotoForm(MainForm);
+                    }
                     return true;
                 case ReaderMenuList:
                     FrmGotoForm(MainForm);

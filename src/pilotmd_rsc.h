@@ -11,8 +11,9 @@
 /* MainForm menu */
 #define MainMenuBar             1100
 #define MainMenuBeam            1101
-#define MainMenuRefresh         1102
-#define MainMenuAbout           1103
+#define MainMenuDelete          1102
+#define MainMenuRefresh         1103
+#define MainMenuAbout           1104
 
 /* ReaderForm controls */
 #define ReaderScrollBar         2001
@@ -25,13 +26,15 @@
 #define ReaderMenuTop           2101
 #define ReaderMenuBottom        2102
 #define ReaderMenuBeam          2103
-#define ReaderMenuList          2104
-#define ReaderMenuAbout         2105
+#define ReaderMenuDelete        2104
+#define ReaderMenuList          2105
+#define ReaderMenuAbout         2106
 
 /* Alerts */
 #define AboutAlert              3000
 #define RomIncompatibleAlert    3001
 #define BeamUnsupportedAlert    3002
 #define BeamErrorAlert          3003
+#define DeleteConfirmAlert      3004
 
 #endif /* PILOTMD_RSC_H */

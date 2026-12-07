@@ -1,0 +1,59 @@
+name: Release PilotMD
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Pillow for Markdown image conversion
+        run: python3 -m pip install --upgrade pillow
+
+      - name: Build PilotMD.prc
+        run: ./make-prc.sh
+
+      - name: Build PilotMD-Docs.pdb
+        run: |
+          ./make-pdb.sh
+          python3 cli/pilotmd.py --inspect PilotMD-Docs.pdb
+
+      - name: Verify build outputs
+        run: ls -lh PilotMD.prc PilotMD-Docs.pdb
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pilotmd-build
+          path: |
+            PilotMD.prc
+            PilotMD-Docs.pdb
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: |
+            PilotMD.prc
+            PilotMD-Docs.pdb
