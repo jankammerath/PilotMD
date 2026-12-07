@@ -43,7 +43,8 @@
 /* MainForm Mail-style borderless list geometry */
 #define LIST_X              0
 #define LIST_Y              29
-#define LIST_W              151
+#define LIST_W_FULL         160
+#define LIST_W_SCROLL       151
 #define LIST_ROW_H          11
 #define LIST_VISIBLE_ROWS   11
 #define LIST_H              (LIST_ROW_H * LIST_VISIBLE_ROWS)
@@ -836,11 +837,17 @@ static void ShowAboutAlert(AppState *st)
  * MainForm (Borderless Mail-Style Document List)
  * ========================================================================= */
 
+static Int16 ListWidth(AppState *st)
+{
+    return (st && st->docCount > LIST_VISIBLE_ROWS) ? LIST_W_SCROLL : LIST_W_FULL;
+}
+
 static void DrawDocRow(AppState *st, UInt16 docIdx, Coord y)
 {
     MemHandle h;
     const UInt8 *rec;
     UInt16 titleLen;
+    Int16 listW = ListWidth(st);
     Int16 maxW;
     Int16 drawLen;
     Boolean fits;
@@ -880,11 +887,11 @@ static void DrawDocRow(AppState *st, UInt16 docIdx, Coord y)
         /* Mail-style right-aligned creation date */
         if (datePtr && dateLen > 0) {
             WinDrawChars(datePtr, (Int16)dateLen,
-                         (Coord)(LIST_X + LIST_W - 2 - dateW), y);
+                         (Coord)(LIST_X + listW - 2 - dateW), y);
         }
 
         /* Left-aligned document title, truncated cleanly before date column */
-        maxW = (Int16)(LIST_W - 4 - (dateW > 0 ? (dateW + 6) : 0));
+        maxW = (Int16)(listW - 4 - (dateW > 0 ? (dateW + 6) : 0));
         if (maxW < 20) {
             maxW = 20;
         }
@@ -893,7 +900,7 @@ static void DrawDocRow(AppState *st, UInt16 docIdx, Coord y)
         if (!fits && drawLen > 0) {
             Int16 truncW;
             ellipW = FntCharsWidth("...", 3);
-            truncW = (Int16)(LIST_W - 4 - (dateW > 0 ? (dateW + 6) : 0) - ellipW);
+            truncW = (Int16)(listW - 4 - (dateW > 0 ? (dateW + 6) : 0) - ellipW);
             if (truncW > 0) {
                 drawLen = (Int16)titleLen;
                 FntCharsInWidth(titlePtr, &truncW, &drawLen, &fits);
@@ -911,15 +918,16 @@ static void DrawDocRow(AppState *st, UInt16 docIdx, Coord y)
     MemHandleUnlock(h);
 }
 
-static void DrawMainListHeader(void)
+static void DrawMainListHeader(AppState *st)
 {
     FontID oldFont;
     Int16 dateHdrW;
+    Int16 listW = ListWidth(st);
 
     oldFont = FntSetFont(boldFont);
     WinDrawChars("Title", 5, 2, 16);
     dateHdrW = FntCharsWidth("Date", 4);
-    WinDrawChars("Date", 4, (Coord)(LIST_X + LIST_W - 2 - dateHdrW), 16);
+    WinDrawChars("Date", 4, (Coord)(LIST_X + listW - 2 - dateHdrW), 16);
     FntSetFont(oldFont);
 }
 
@@ -947,10 +955,11 @@ static void DrawMainListRows(AppState *st)
     RectangleType r;
     FontID oldFont;
     Int16 row;
+    Int16 listW = ListWidth(st);
 
     r.topLeft.x = LIST_X;
     r.topLeft.y = LIST_Y;
-    r.extent.x = LIST_W;
+    r.extent.x = listW;
     r.extent.y = LIST_H;
     WinEraseRectangle(&r, 0);
 
@@ -979,7 +988,7 @@ static void DrawMainListRows(AppState *st)
             RectangleType selR;
             selR.topLeft.x = LIST_X;
             selR.topLeft.y = rowY;
-            selR.extent.x = LIST_W;
+            selR.extent.x = listW;
             selR.extent.y = LIST_ROW_H;
             WinInvertRectangle(&selR, 0);
         }
@@ -989,7 +998,7 @@ static void DrawMainListRows(AppState *st)
 static void RefreshMainForm(AppState *st, FormType *frm)
 {
     FrmDrawForm(frm);
-    DrawMainListHeader();
+    DrawMainListHeader(st);
     UpdateMainScrollBar(st, frm);
     DrawMainListRows(st);
 }
@@ -1060,7 +1069,7 @@ static Boolean MainFormHandleEvent(EventType *event)
             return true;
 
         case penDownEvent:
-            if (event->screenX >= LIST_X && event->screenX < LIST_X + LIST_W &&
+            if (event->screenX >= LIST_X && event->screenX < LIST_X + ListWidth(st) &&
                 event->screenY >= LIST_Y && event->screenY < LIST_Y + LIST_H) {
                 Int16 row = (Int16)((event->screenY - LIST_Y) / LIST_ROW_H);
                 UInt16 docIdx = (UInt16)(st->listTop + row);
