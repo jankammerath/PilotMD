@@ -17,6 +17,7 @@ MENU ID MainMenuBar
 BEGIN
     PULLDOWN "File"
     BEGIN
+        MENUITEM "Beam Document" ID MainMenuBeam "B"
         MENUITEM "Refresh List" ID MainMenuRefresh "R"
         MENUITEM SEPARATOR
         MENUITEM "About PilotMD" ID MainMenuAbout
@@ -41,6 +42,7 @@ BEGIN
         MENUITEM "Top of Document" ID ReaderMenuTop "T"
         MENUITEM "Bottom of Document" ID ReaderMenuBottom "B"
         MENUITEM SEPARATOR
+        MENUITEM "Beam Document" ID ReaderMenuBeam "I"
         MENUITEM "Document List" ID ReaderMenuList "L"
     END
     PULLDOWN "Help"
@@ -62,5 +64,21 @@ ERROR
 BEGIN
     TITLE "System Incompatible"
     MESSAGE "PilotMD requires Palm OS 2.0 or later."
+    BUTTONS "OK"
+END
+
+ALERT ID BeamUnsupportedAlert
+INFORMATION
+BEGIN
+    TITLE "Beam Unavailable"
+    MESSAGE "Infrared beaming requires Palm OS 3.0 or later."
+    BUTTONS "OK"
+END
+
+ALERT ID BeamErrorAlert
+ERROR
+BEGIN
+    TITLE "Beam Failed"
+    MESSAGE "Could not beam the selected document."
     BUTTONS "OK"
 END

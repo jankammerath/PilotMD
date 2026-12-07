@@ -15,6 +15,7 @@
 /* Database identifiers */
 #define PILOTMD_CREATOR     'PlMD'
 #define PILOTMD_DB_TYPE     'DATA'
+#define PILOTMD_DB_NAME     "PilotMD-Docs"
 #define PILOTMD_FTR_STATE   0
 
 /* Binary record format constants (must match cli/pilotmd.py) */
@@ -113,6 +114,210 @@ static Err CheckRomVersion(void)
         return sysErrRomIncompatible;
     }
     return errNone;
+}
+
+/* Exchange Manager (IR Beaming) is available on Palm OS 3.0+ */
+static Boolean HasExchangeMgr(void)
+{
+    UInt32 romVersion = 0;
+    FtrGet(sysFtrCreator, sysFtrNumROMVersion, &romVersion);
+    return (Boolean)(romVersion >= sysMakeROMVersion(3, 0, 0, sysROMStageDevelopment, 0));
+}
+
+/* Register .pmd extension with Exchange Manager on OS 3.0+ */
+static void RegisterExchangeData(void)
+{
+    if (HasExchangeMgr()) {
+        ExgRegisterData(PILOTMD_CREATOR, exgRegExtensionID, "pmd");
+    }
+}
+
+/* Beam a Markdown document record over Infrared (Palm OS 3.0+) */
+static void BeamDocument(AppState *st, UInt16 docIndex)
+{
+    ExgSocketType exgSocket;
+    MemHandle h;
+    const UInt8 *rec;
+    UInt32 recSize;
+    UInt32 sent = 0;
+    UInt16 titleLen;
+    UInt16 copyLen;
+    Char titleBuf[48];
+    Char nameBuf[20];
+    Err err = errNone;
+
+    if (!HasExchangeMgr()) {
+        FrmAlert(BeamUnsupportedAlert);
+        return;
+    }
+
+    if (!st || !st->db || docIndex >= st->docCount) {
+        FrmAlert(BeamErrorAlert);
+        return;
+    }
+
+    h = DmQueryRecord(st->db, docIndex);
+    if (!h) {
+        FrmAlert(BeamErrorAlert);
+        return;
+    }
+
+    recSize = MemHandleSize(h);
+    rec = (const UInt8 *)MemHandleLock(h);
+    if (!rec || recSize < 8) {
+        if (rec) {
+            MemHandleUnlock(h);
+        }
+        FrmAlert(BeamErrorAlert);
+        return;
+    }
+
+    /* Extract document title for the Palm OS beam confirmation dialog */
+    if (rec[0] == REC_MAGIC_0 && rec[1] == REC_MAGIC_1) {
+        titleLen = ReadU16(rec + 4);
+        copyLen = titleLen;
+        if (copyLen >= sizeof(titleBuf)) {
+            copyLen = (UInt16)(sizeof(titleBuf) - 1);
+        }
+        MemMove(titleBuf, rec + 8, (Int32)copyLen);
+        titleBuf[copyLen] = '\0';
+    } else {
+        StrCopy(titleBuf, "Markdown Document");
+    }
+
+    StrCopy(nameBuf, "document.pmd");
+
+    MemSet(&exgSocket, sizeof(exgSocket), 0);
+    exgSocket.target = PILOTMD_CREATOR;
+    exgSocket.description = titleBuf;
+    exgSocket.name = nameBuf;
+    exgSocket.length = recSize;
+    exgSocket.goToCreator = PILOTMD_CREATOR;
+
+    err = ExgPut(&exgSocket);
+    if (err == errNone) {
+        while (sent < recSize && err == errNone) {
+            UInt32 n = ExgSend(&exgSocket, rec + sent, recSize - sent, &err);
+            sent += n;
+            if (n == 0 && err == errNone) {
+                err = exgErrUserCancel;
+            }
+        }
+        err = ExgDisconnect(&exgSocket, err);
+    }
+
+    MemHandleUnlock(h);
+
+    if (err != errNone && err != exgErrUserCancel) {
+        FrmAlert(BeamErrorAlert);
+    }
+}
+
+/* Receive a beamed Markdown document record over Infrared (Palm OS 3.0+) */
+static Err ReceiveBeamedDocument(ExgSocketPtr exgSocketP)
+{
+    Err err;
+    DmOpenRef db = 0;
+    UInt16 recIdx = dmMaxRecordIndex;
+    MemHandle recH = 0;
+    UInt32 totalRead = 0;
+    UInt32 recCap = 512;
+    UInt8 chunk[256];
+    UInt32 got;
+    UInt8 *recP;
+    Boolean validHeader = false;
+
+    if (!HasExchangeMgr()) {
+        return errNone;
+    }
+
+    err = ExgAccept(exgSocketP);
+    if (err != errNone) {
+        return err;
+    }
+
+    db = DmOpenDatabaseByTypeCreator(PILOTMD_DB_TYPE, PILOTMD_CREATOR, dmModeReadWrite);
+    if (!db) {
+        err = DmCreateDatabase(0, PILOTMD_DB_NAME, PILOTMD_CREATOR, PILOTMD_DB_TYPE, false);
+        if (err == errNone) {
+            db = DmOpenDatabaseByTypeCreator(PILOTMD_DB_TYPE, PILOTMD_CREATOR, dmModeReadWrite);
+        }
+    }
+
+    if (!db) {
+        ExgDisconnect(exgSocketP, err ? err : dmErrCantOpen);
+        return err ? err : dmErrCantOpen;
+    }
+
+    if (exgSocketP->length > recCap && exgSocketP->length < 62000UL) {
+        recCap = exgSocketP->length;
+    }
+
+    recH = DmNewRecord(db, &recIdx, recCap);
+    if (!recH) {
+        DmCloseDatabase(db);
+        ExgDisconnect(exgSocketP, memErrNotEnoughSpace);
+        return memErrNotEnoughSpace;
+    }
+
+    do {
+        got = ExgReceive(exgSocketP, chunk, sizeof(chunk), &err);
+        if (got > 0 && err == errNone) {
+            if (totalRead + got > recCap) {
+                UInt32 newCap = recCap * 2;
+                if (newCap < totalRead + got) {
+                    newCap = totalRead + got;
+                }
+                if (newCap > 62000UL) {
+                    err = memErrNotEnoughSpace;
+                    break;
+                }
+                DmReleaseRecord(db, recIdx, true);
+                recH = DmResizeRecord(db, recIdx, newCap);
+                if (!recH) {
+                    err = memErrNotEnoughSpace;
+                    break;
+                }
+                recCap = newCap;
+            }
+            recP = (UInt8 *)MemHandleLock(recH);
+            if (!recP) {
+                err = memErrChunkLocked;
+                break;
+            }
+            DmWrite(recP, totalRead, chunk, got);
+            MemHandleUnlock(recH);
+            totalRead += got;
+        }
+    } while (got > 0 && err == errNone);
+
+    if (err == errNone && totalRead >= 8) {
+        recP = (UInt8 *)MemHandleLock(recH);
+        if (recP) {
+            if (recP[0] == REC_MAGIC_0 && recP[1] == REC_MAGIC_1 &&
+                (recP[2] == REC_VERSION_V1 || recP[2] == REC_VERSION_V2)) {
+                validHeader = true;
+            }
+            MemHandleUnlock(recH);
+        }
+    }
+
+    if (err == errNone && validHeader) {
+        DmReleaseRecord(db, recIdx, true);
+        if (totalRead < recCap) {
+            DmResizeRecord(db, recIdx, totalRead);
+        }
+    } else {
+        DmReleaseRecord(db, recIdx, false);
+        DmRemoveRecord(db, recIdx);
+        if (err == errNone) {
+            err = exgErrBadData;
+        }
+    }
+
+    DmCloseDatabase(db);
+    err = ExgDisconnect(exgSocketP, err);
+    return err;
 }
 
 /* Open or reopen the PilotMD-Docs PDB database */
@@ -716,7 +921,6 @@ static void DrawMainListHeader(void)
     dateHdrW = FntCharsWidth("Date", 4);
     WinDrawChars("Date", 4, (Coord)(LIST_X + LIST_W - 2 - dateHdrW), 16);
     FntSetFont(oldFont);
-    WinDrawLine(0, 27, 159, 27);
 }
 
 static void UpdateMainScrollBar(AppState *st, FormType *frm)
@@ -760,12 +964,25 @@ static void DrawMainListRows(AppState *st)
         return;
     }
 
+    if (st->currentDoc >= st->docCount) {
+        st->currentDoc = (UInt16)(st->docCount - 1);
+    }
+
     for (row = 0; row < LIST_VISIBLE_ROWS; row++) {
         UInt16 docIdx = (UInt16)(st->listTop + row);
+        Coord rowY = (Coord)(LIST_Y + row * LIST_ROW_H);
         if (docIdx >= st->docCount) {
             break;
         }
-        DrawDocRow(st, docIdx, (Coord)(LIST_Y + row * LIST_ROW_H));
+        DrawDocRow(st, docIdx, rowY);
+        if (docIdx == st->currentDoc) {
+            RectangleType selR;
+            selR.topLeft.x = LIST_X;
+            selR.topLeft.y = rowY;
+            selR.extent.x = LIST_W;
+            selR.extent.y = LIST_ROW_H;
+            WinInvertRectangle(&selR, 0);
+        }
     }
 }
 
@@ -797,6 +1014,37 @@ static void ScrollMainListTo(AppState *st, FormType *frm, Int16 newTop)
     }
 }
 
+static void MoveMainSelection(AppState *st, FormType *frm, Int16 delta)
+{
+    Int16 nextDoc;
+
+    if (st->docCount == 0) {
+        return;
+    }
+
+    nextDoc = (Int16)st->currentDoc + delta;
+    if (nextDoc < 0) {
+        nextDoc = 0;
+    }
+    if (nextDoc >= (Int16)st->docCount) {
+        nextDoc = (Int16)(st->docCount - 1);
+    }
+
+    if ((UInt16)nextDoc == st->currentDoc) {
+        return;
+    }
+
+    st->currentDoc = (UInt16)nextDoc;
+    if (nextDoc < st->listTop) {
+        st->listTop = nextDoc;
+    } else if (nextDoc >= st->listTop + LIST_VISIBLE_ROWS) {
+        st->listTop = (Int16)(nextDoc - LIST_VISIBLE_ROWS + 1);
+    }
+
+    DrawMainListRows(st);
+    UpdateMainScrollBar(st, frm);
+}
+
 static Boolean MainFormHandleEvent(EventType *event)
 {
     AppState *st = GetState();
@@ -817,13 +1065,8 @@ static Boolean MainFormHandleEvent(EventType *event)
                 Int16 row = (Int16)((event->screenY - LIST_Y) / LIST_ROW_H);
                 UInt16 docIdx = (UInt16)(st->listTop + row);
                 if (docIdx < st->docCount) {
-                    RectangleType r;
-                    r.topLeft.x = LIST_X;
-                    r.topLeft.y = (Coord)(LIST_Y + row * LIST_ROW_H);
-                    r.extent.x = LIST_W;
-                    r.extent.y = LIST_ROW_H;
-                    WinInvertRectangle(&r, 0);
                     st->currentDoc = docIdx;
+                    DrawMainListRows(st);
                     FrmGotoForm(ReaderForm);
                     return true;
                 }
@@ -845,19 +1088,28 @@ static Boolean MainFormHandleEvent(EventType *event)
 
         case keyDownEvent:
             if (event->data.keyDown.chr == pageUpChr) {
-                ScrollMainListTo(st, frm, (Int16)(st->listTop - (LIST_VISIBLE_ROWS - 1)));
+                MoveMainSelection(st, frm, -1);
                 return true;
             } else if (event->data.keyDown.chr == pageDownChr) {
-                ScrollMainListTo(st, frm, (Int16)(st->listTop + (LIST_VISIBLE_ROWS - 1)));
+                MoveMainSelection(st, frm, 1);
+                return true;
+            } else if ((event->data.keyDown.chr == linefeedChr ||
+                        event->data.keyDown.chr == chrCarriageReturn) &&
+                       st->docCount > 0) {
+                FrmGotoForm(ReaderForm);
                 return true;
             }
             break;
 
         case menuEvent:
             switch (event->data.menu.itemID) {
+                case MainMenuBeam:
+                    BeamDocument(st, st->currentDoc);
+                    return true;
                 case MainMenuRefresh:
                     OpenDocsDatabase(st);
                     st->listTop = 0;
+                    st->currentDoc = 0;
                     RefreshMainForm(st, frm);
                     return true;
                 case MainMenuAbout:
@@ -973,6 +1225,9 @@ static Boolean ReaderFormHandleEvent(EventType *event)
                 case ReaderMenuBottom:
                     ScrollReaderTo(st, frm, ComputeMaxTopLine(st));
                     return true;
+                case ReaderMenuBeam:
+                    BeamDocument(st, st->currentDoc);
+                    return true;
                 case ReaderMenuList:
                     FrmGotoForm(MainForm);
                     return true;
@@ -1024,6 +1279,7 @@ static Err AppStart(void)
     MemSet(st, sizeof(AppState), 0);
     FtrSet(PILOTMD_CREATOR, PILOTMD_FTR_STATE, (UInt32)st);
 
+    RegisterExchangeData();
     OpenDocsDatabase(st);
     FrmGotoForm(MainForm);
     return errNone;
@@ -1065,20 +1321,32 @@ UInt32 PilotMain(UInt16 cmd, MemPtr cmdPBP, UInt16 launchFlags)
 {
     Err err;
 
-    (void)cmdPBP;
     (void)launchFlags;
 
-    if (cmd == sysAppLaunchCmdNormalLaunch) {
-        err = CheckRomVersion();
-        if (err) {
-            return err;
-        }
-        err = AppStart();
-        if (err) {
-            return err;
-        }
-        AppEventLoop();
-        AppStop();
+    switch (cmd) {
+        case sysAppLaunchCmdNormalLaunch:
+            err = CheckRomVersion();
+            if (err) {
+                return err;
+            }
+            err = AppStart();
+            if (err) {
+                return err;
+            }
+            AppEventLoop();
+            AppStop();
+            break;
+
+        case sysAppLaunchCmdSyncNotify:
+        case sysAppLaunchCmdSystemReset:
+            RegisterExchangeData();
+            break;
+
+        case sysAppLaunchCmdExgReceiveData:
+            return ReceiveBeamedDocument((ExgSocketPtr)cmdPBP);
+
+        default:
+            break;
     }
     return errNone;
 }
