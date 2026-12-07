@@ -66,3 +66,11 @@ Downloads the article and its images into `markdown/` and `markdown/images/<slug
 ### 4. Sync to Palm Pilot / Emulator
 
 Install both `PilotMD.prc` and `PilotMD-Docs.pdb` via HotSync, `pilot-xfer`, or a Palm OS emulator (e.g. CloudPilot, POSE, Mu).
+
+## Creating a Release
+
+Push a version tag to trigger the GitHub Actions release workflow (`.github/workflows/release.yml`), which builds and attaches both `PilotMD.prc` and `PilotMD-Docs.pdb` to a GitHub Release:
+
+```bash
+git tag v1.0.0 && git push origin v1.0.0
+```
